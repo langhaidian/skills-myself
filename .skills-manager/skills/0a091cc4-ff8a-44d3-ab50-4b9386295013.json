@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "0a091cc4-ff8a-44d3-ab50-4b9386295013",
+  "path": "emil-design-eng",
+  "path_key": "emil-design-eng",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

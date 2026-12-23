@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "5a9db032-3db7-4a25-9b88-bb83527e88b2",
+  "path": "apple-design",
+  "path_key": "apple-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}

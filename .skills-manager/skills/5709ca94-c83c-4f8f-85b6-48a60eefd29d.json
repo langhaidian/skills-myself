@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "5709ca94-c83c-4f8f-85b6-48a60eefd29d",
+  "path": "kitter",
+  "path_key": "kitter",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "import",
+    "ref": null,
+    "subpath": null,
+    "branch": null
+  }
+}
