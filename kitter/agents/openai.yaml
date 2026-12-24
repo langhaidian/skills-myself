@@ -1,6 +1,0 @@
-interface:
-  display_name: "Kitter"
-  short_description: "Manage skills in one library and install them project-first with minimal global scope"
-  default_prompt: "Use $kitter to show me how to manage and install skills with Kitter."
-policy:
-  allow_implicit_invocation: false
