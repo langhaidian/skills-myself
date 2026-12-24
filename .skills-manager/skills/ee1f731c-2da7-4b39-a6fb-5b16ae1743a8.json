@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "ee1f731c-2da7-4b39-a6fb-5b16ae1743a8",
+  "path": "deep-research",
+  "path_key": "deep-research",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "google-gemini/demolab/deep-research",
+    "subpath": "skills/deep-research",
+    "branch": null
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "6d8d0a6d-00f8-4ffe-bf91-2538d26e7e12",
+  "path": "research-visuals",
+  "path_key": "research-visuals",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "google-gemini/demolab/research-visuals",
+    "subpath": "skills/research-visuals",
+    "branch": null
+  }
+}

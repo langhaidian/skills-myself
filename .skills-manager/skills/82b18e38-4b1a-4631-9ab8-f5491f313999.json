@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "82b18e38-4b1a-4631-9ab8-f5491f313999",
+  "path": "gemini-frontend-design",
+  "path_key": "gemini-frontend-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "google-gemini/demolab/gemini-frontend-design",
+    "subpath": "skills/gemini-frontend-design",
+    "branch": null
+  }
+}

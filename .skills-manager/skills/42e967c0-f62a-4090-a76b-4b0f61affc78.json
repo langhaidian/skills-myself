@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "42e967c0-f62a-4090-a76b-4b0f61affc78",
+  "path": "nano-banana-parallax",
+  "path_key": "nano-banana-parallax",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "google-gemini/demolab/nano-banana-parallax",
+    "subpath": "skills/nano-banana-parallax",
+    "branch": null
+  }
+}
