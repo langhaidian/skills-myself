@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "779d3985-bf43-4683-9f90-6ce9f43176f9",
+  "path": "ponytail-task-to-pr",
+  "path_key": "ponytail-task-to-pr",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "dietrichgebert/ponytail/ponytail-task-to-pr",
+    "subpath": "skills/ponytail-task-to-pr",
+    "branch": null
+  }
+}

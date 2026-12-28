@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "2cde3fff-279d-4559-901a-f6c48d004eea",
+  "path": "ponytail-gain",
+  "path_key": "ponytail-gain",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "dietrichgebert/ponytail/ponytail-gain",
+    "subpath": "skills/ponytail-gain",
+    "branch": null
+  }
+}

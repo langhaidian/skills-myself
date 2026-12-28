@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "df7bc82b-a19c-4cf5-8a18-fe284a569456",
+  "path": "ponytail-debt",
+  "path_key": "ponytail-debt",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "dietrichgebert/ponytail/ponytail-debt",
+    "subpath": "skills/ponytail-debt",
+    "branch": null
+  }
+}

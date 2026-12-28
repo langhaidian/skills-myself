@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "46a91421-da51-44a1-9075-e7833f250219",
+  "path": "ponytail-help",
+  "path_key": "ponytail-help",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "dietrichgebert/ponytail/ponytail-help",
+    "subpath": "skills/ponytail-help",
+    "branch": null
+  }
+}
