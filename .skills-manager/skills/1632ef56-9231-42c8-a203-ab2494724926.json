@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "1632ef56-9231-42c8-a203-ab2494724926",
+  "path": "writing-fragments",
+  "path_key": "writing-fragments",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/in-progress/writing-fragments",
+    "branch": null
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "a9fbd941-9c43-4bd0-b79d-dc95bb26fb29",
+  "path": "grill-me",
+  "path_key": "grill-me",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/productivity/grill-me",
+    "branch": null
+  }
+}

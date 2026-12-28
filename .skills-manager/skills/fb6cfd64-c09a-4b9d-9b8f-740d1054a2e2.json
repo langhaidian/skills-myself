@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "fb6cfd64-c09a-4b9d-9b8f-740d1054a2e2",
+  "path": "git-guardrails-claude-code",
+  "path_key": "git-guardrails-claude-code",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/misc/git-guardrails-claude-code",
+    "branch": null
+  }
+}

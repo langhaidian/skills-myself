@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "28a2720a-f65c-4df6-99e7-80cf2af5c53f",
+  "path": "writing-beats",
+  "path_key": "writing-beats",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/in-progress/writing-beats",
+    "branch": null
+  }
+}

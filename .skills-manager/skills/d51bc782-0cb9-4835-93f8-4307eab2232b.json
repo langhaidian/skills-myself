@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "d51bc782-0cb9-4835-93f8-4307eab2232b",
+  "path": "prototype",
+  "path_key": "prototype",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/engineering/prototype",
+    "branch": null
+  }
+}

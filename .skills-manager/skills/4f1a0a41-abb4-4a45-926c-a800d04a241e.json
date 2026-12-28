@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "4f1a0a41-abb4-4a45-926c-a800d04a241e",
+  "path": "loop-me",
+  "path_key": "loop-me",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/in-progress/loop-me",
+    "branch": null
+  }
+}

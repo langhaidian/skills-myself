@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "a4fbfbf8-1cac-4ca9-be4c-925c15365029",
+  "path": "to-tickets",
+  "path_key": "to-tickets",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/engineering/to-tickets",
+    "branch": null
+  }
+}

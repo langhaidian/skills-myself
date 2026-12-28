@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "c8401874-ccff-4fc1-becb-be8c235aae2c",
+  "path": "claude-handoff",
+  "path_key": "claude-handoff",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/in-progress/claude-handoff",
+    "branch": null
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "219ffb5b-b1fc-430a-9f47-0194500a3496",
+  "path": "software-factory",
+  "path_key": "software-factory",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/in-progress/software-factory",
+    "branch": null
+  }
+}

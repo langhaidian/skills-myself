@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "774ef99d-d54f-430b-b591-97ff41703038",
+  "path": "ea",
+  "path_key": "ea",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/mattpocock/skills",
+    "subpath": "skills/in-progress/ea",
+    "branch": null
+  }
+}
