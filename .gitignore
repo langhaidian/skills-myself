@@ -5,8 +5,3 @@ Thumbs.db
 .skills-manager.lock
 __pycache__/
 *.pyc
-
-# skills-manager: oversized skills excluded from backup (auto-managed)
-/douyin-interact-bridge-skill/
-/.skills-manager/skills/35a3b001-1e0b-4a5a-8949-4427573ff4c0.json
-# skills-manager: end oversized skills

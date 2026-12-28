@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "5963f725-f040-4547-950b-85f21a11f655",
+  "path": "security-audit",
+  "path_key": "security-audit",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "cloudflare/security-audit-skill/security-audit",
+    "subpath": "skills/security-audit",
+    "branch": null
+  }
+}

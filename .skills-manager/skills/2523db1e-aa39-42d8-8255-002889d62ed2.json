@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "2523db1e-aa39-42d8-8255-002889d62ed2",
+  "path": "use-modern-go",
+  "path_key": "use-modern-go",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "skillssh",
+    "ref": "jetbrains/go-modern-guidelines/use-modern-go",
+    "subpath": "plugin/skills/use-modern-go",
+    "branch": null
+  }
+}
