@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "6bb0b772-936d-4df1-ae54-c94a4ee6aac7",
+  "path": "unslop-dashboard",
+  "path_key": "unslop-dashboard",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/yasirnoori/unslop-dashboard",
+    "subpath": "unslop-dashboard",
+    "branch": null
+  }
+}
