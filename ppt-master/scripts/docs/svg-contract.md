@@ -437,6 +437,17 @@ PowerPoint dimensions are errors. Optional root `width`/`height` do not
 override `viewBox`. Root `<svg>` transform is forbidden; nested crop and
 `<symbol viewBox>` keep their own contracts.
 
+**Study provenance** — Optional root `data-pptx-studies` supplies
+[study handles](./svg-pipeline.md#study-provenance) to the checker.
+It has no effect on native drawing or slide structure.
+
+**Foreground depth layering** — Optional `data-pptx-depth-layer="foreground"`
+on a transparent cutout `<image>` (or its ancestor group) marks intentional
+3D pop-out overlap (`#A2-02`/`#A2-03`) across oversized display typography
+(`>= 44 px` height, `< 55%` line width covered); opaque images, body/caption
+text, and heavily buried headlines still trigger `image_over_text`. Ignored
+by DrawingML export.
+
 **Native PowerPoint background promotion**: outside structured mode, the first
 eligible visual layer may be a direct full-canvas `<rect>` or one inside a
 simple single-child group. Its fill must have a registered native mapping
