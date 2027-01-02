@@ -18,6 +18,7 @@ import argparse
 import html
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -34,12 +35,19 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from console_encoding import configure_utf8_stdio, read_utf8_stdin  # noqa: E402
+from font_assets import fontconfig_env  # noqa: E402
+from font_resolver import face_has_real_weight, resolve_font_face  # noqa: E402
 from project_specs import parse_markdown_artifact, parse_spec_lock  # noqa: E402
 from svg_to_pptx.drawingml.elements import (  # noqa: E402
     _monospace_advance_em, estimate_single_line_text_frame_width,
 )
+from svg_to_pptx.drawingml.text_baseline import font_vertical_metrics  # noqa: E402
+from svg_to_pptx.drawingml.text_properties import parse_project_font_weight  # noqa: E402
 from svg_to_pptx.drawingml.utils import (  # noqa: E402
-    get_font_advances, is_cjk_char, parse_font_family, split_project_text_clusters,
+    get_font_advances,
+    is_cjk_char,
+    parse_font_family,
+    split_project_text_clusters,
 )
 
 
@@ -73,6 +81,8 @@ _BREAKABLE_SPACE_RE = re.compile(r'[^\S\u00a0\u2007\u202f]+')
 # space-delimited run (soft hyphen, zero-width space, em-dash).
 _STANDALONE_BREAK_CHARS = frozenset('\u00ad\u200b\u2014')
 _WEIGHTS = ('normal', 'bold', '100', '200', '300', '400', '500', '600', '700', '800', '900')
+_BOLD_WEIGHTS = frozenset(weight for weight in _WEIGHTS if parse_project_font_weight(weight).value)
+_ROLE_METAVAR = 'NAME:FAMILY:SIZE[:WEIGHT]'
 _CALIBRATION_CJK_SAMPLE = '天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往'
 _CALIBRATION_LATIN_SAMPLE = 'Clear Slides Make Big Ideas Easy to See.'
 _CALIBRATION_CAPS_SAMPLE = 'CLEAR SLIDES MAKE BIG IDEAS EASY TO SEE.'
@@ -526,15 +536,13 @@ def text_box(
 
 
 def _role_argument(value: str) -> tuple[str, str, float, str]:
-    weight = 'normal'
-    parts = value.rsplit(':', 1)
-    if len(parts) == 2 and parts[1].strip().casefold() in _ROLE_WEIGHTS:
-        value, weight = parts[0], parts[1].strip().casefold()
-    try:
-        name_and_family, raw_size = value.rsplit(':', 1)
-        name, family = name_and_family.split(':', 1)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError('expected NAME:FAMILY:SIZE[:bold]') from exc
+    parts = value.split(':')
+    if len(parts) not in (3, 4):
+        raise argparse.ArgumentTypeError(f'expected {_ROLE_METAVAR}')
+    name, family, raw_size = parts[:3]
+    weight = parts[3].strip().casefold() if len(parts) == 4 else 'normal'
+    if weight not in _WEIGHTS:
+        raise argparse.ArgumentTypeError(f'invalid WEIGHT {weight!r}, choose from {", ".join(_WEIGHTS)}')
     name, family = name.strip().casefold(), family.strip()
     if not name or not family:
         raise argparse.ArgumentTypeError('expected non-empty NAME and FAMILY')
@@ -543,9 +551,6 @@ def _role_argument(value: str) -> tuple[str, str, float, str]:
     except (argparse.ArgumentTypeError, ValueError) as exc:
         raise argparse.ArgumentTypeError('SIZE must be a positive finite number') from exc
     return name, family, size, weight
-
-
-_ROLE_WEIGHTS = frozenset({'normal', 'bold'})
 
 
 def _ordered_roles(roles: dict[str, tuple[str, float]]) -> list[tuple[str, str, float]]:
@@ -814,19 +819,32 @@ def _calibration_payload(
     }
 
 
-def _preview_face(target: str, weight: str, characters: set[str]) -> dict:
+def _preview_face(
+    target: str,
+    weight: str,
+    characters: set[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> dict:
     """Check the matched face's own coverage before any glyph fallback."""
-    pattern = target + (':weight=bold' if weight == 'bold' else '')
+    pattern = target + (':weight=bold' if weight in _BOLD_WEIGHTS else '')
+    face = resolve_font_face(target)
+    expected = {target.casefold()}
+    if face.catalog_id and face.family != face.base_family:
+        # Fontconfig maps standalone named-weight families back to the base family.
+        expected.add(face.base_family.casefold())
     try:
+        kwargs = {'env': env} if env is not None else {}
         result = subprocess.run(
             ['fc-match', '-f', '%{family}\n%{charset}', '--', pattern],
             capture_output=True, check=True, timeout=3, encoding='utf-8',
+            **kwargs,
         )
         families, charset = result.stdout.split('\n', 1)
         if not families or not charset.strip():
             raise ValueError('incomplete fc-match output')
         aliases = families.split(',')
-        matched = next((f for f in aliases if f.casefold() == target.casefold()), None)
+        matched = next((f for f in aliases if f.casefold() in expected), None)
         missing = set(characters)
         for item in charset.split():
             if not missing:
@@ -862,29 +880,42 @@ def _digit_diagnostics(family: str, weight: str, target: str) -> dict:
 
 
 def _font_diagnostics(roles: dict, samples: list[str]) -> list[dict]:
-    """Report local preview and target digit metrics independently of layout."""
+    """Report local preview separately from deterministic target metrics."""
     characters = {ch for sample in samples for ch in sample if ch.isprintable() and not ch.isspace()}
     east_asian = {ch for ch in characters if is_cjk_char(ch)}
     previews = {}
     diagnostics = []
-    for name, row in roles.items():
-        family, weight = row['family'], row.get('weight', 'normal')
-        fonts = parse_font_family(family, row.get('language'))
-        samples_by_slot = {'latin': characters}
-        if row.get('slots'):
-            # Quick verification records painted slots without persisting slide text.
-            samples_by_slot = {slot: set() for slot in row['slots']}
-        elif east_asian and fonts['ea'] != fonts['latin']:
-            samples_by_slot = {'latin': characters - east_asian, 'ea': east_asian}
-        for slot, chars in samples_by_slot.items():
-            target = fonts[slot]
-            key = target, weight, frozenset(chars)
-            if key not in previews:
-                previews[key] = _preview_face(target, weight, chars)
-            info = dict(role=name, slot=slot, target=target, weight=weight, **previews[key])
-            if slot == 'latin':
-                info.update(_digit_diagnostics(family, weight, target))
-            diagnostics.append(info)
+    with fontconfig_env() as env:
+        fc_env = env if env.get('FONTCONFIG_FILE') != os.environ.get('FONTCONFIG_FILE') else None
+        for name, row in roles.items():
+            family, weight = row['family'], row.get('weight', 'normal')
+            fonts = parse_font_family(family, row.get('language'))
+            samples_by_slot = {'latin': characters}
+            if row.get('slots'):
+                # Quick verification records painted slots without persisting slide text.
+                samples_by_slot = {slot: set() for slot in row['slots']}
+            elif east_asian and fonts['ea'] != fonts['latin']:
+                samples_by_slot = {'latin': characters - east_asian, 'ea': east_asian}
+            for slot, chars in samples_by_slot.items():
+                target = fonts[slot]
+                key = target, weight, frozenset(chars)
+                if key not in previews:
+                    previews[key] = _preview_face(target, weight, chars, env=fc_env)
+                info = dict(role=name, slot=slot, target=target, weight=weight, **previews[key])
+                face = resolve_font_face(target)
+                if face.catalog_id:
+                    info['availability'] = face.availability
+                    info['real_bold'] = face_has_real_weight(face, 700)
+                metrics = font_vertical_metrics(target, weight)
+                if metrics:
+                    info['vertical_metrics'] = {
+                        'units_per_em': metrics['units_per_em'],
+                        'ascent': metrics['hhea'][0], 'descent': metrics['hhea'][1],
+                        'win_ascent': metrics['win'][0], 'win_descent': metrics['win'][1],
+                    }
+                if slot == 'latin':
+                    info.update(_digit_diagnostics(family, weight, target))
+                diagnostics.append(info)
     return diagnostics
 
 
@@ -894,6 +925,10 @@ def _format_font_diagnostic(info: dict) -> str:
         f"[FONT] {info['role']} {info['slot']} ({info['weight']})",
         f"target={info['target']}", f"fc-match preview={preview}",
     ]
+    if 'availability' in info:
+        parts.append(f"availability={info['availability']}")
+        if info['weight'] in _BOLD_WEIGHTS and not info['real_bold']:
+            parts.append('no cataloged 700 face')
     if info['substituted']:
         parts.append('WARNING: local font substitution')
     if info['missing_glyphs']:
@@ -1028,7 +1063,7 @@ def _run_calibrate(args: argparse.Namespace) -> int:
     lock_path = project_path / 'spec_lock.md'
     if not lock_path.is_file() and not args.role:
         print(
-            'Calibration requires spec_lock.md or at least one --role NAME:FAMILY:SIZE[:bold] entry.',
+            f'Calibration requires spec_lock.md or at least one --role {_ROLE_METAVAR} entry.',
             file=sys.stderr,
         )
         return 2
@@ -1090,7 +1125,9 @@ def _run_calibrate(args: argparse.Namespace) -> int:
                 'no design_spec.md in this project (Quick Mode writes none), so the '
                 '--outline column has no §IX source and stays empty'
             )
-        bold_roles = sorted(name for name, row in merged_roles.items() if row.get('weight') == 'bold')
+        bold_roles = sorted(
+            name for name, row in merged_roles.items() if row.get('weight') in _BOLD_WEIGHTS
+        )
         payload['notes'].append(
             'rates for ' + ', '.join(bold_roles) + ' are measured at bold weight'
             if bold_roles else
@@ -1116,9 +1153,12 @@ def _run_calibrate(args: argparse.Namespace) -> int:
 
 
 def _add_style_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('--size', type=_positive_float, required=True)
-    parser.add_argument('--family', default='Calibri')
-    parser.add_argument('--weight', choices=_WEIGHTS, default='normal')
+    parser.add_argument('--size', '--font-size', type=_positive_float, required=True)
+    parser.add_argument('--family', '--font-family', default='Calibri')
+    parser.add_argument(
+        '--weight', '--font-weight', choices=_WEIGHTS, default='normal', metavar='WEIGHT',
+        help=f'Choose from {", ".join(_WEIGHTS)}.',
+    )
     parser.add_argument('--letter-spacing', type=_bounded_float, default=0.0)
     parser.add_argument(
         '--no-headroom',
@@ -1132,21 +1172,34 @@ def build_parser() -> argparse.ArgumentParser:
         description='Measure, wrap, and calibrate SVG authoring text.'
     )
     subparsers = parser.add_subparsers(dest='command', required=True)
+    measurement_help = (
+        'A positional "-" is literal text. Use measure --stdin for piped lines. '
+        'measure --json always returns a JSON array [{"text": ..., "width": ...}], even for one line.'
+    )
 
-    measure = subparsers.add_parser('measure', help='Measure single-line text.')
+    measure = subparsers.add_parser('measure', help='Measure single-line text.', epilog=measurement_help)
     measure.add_argument('text', metavar='TEXT', nargs='*')
-    measure.add_argument('--stdin', action='store_true')
+    measure.add_argument('--stdin', action='store_true', help='Measure each UTF-8 input line instead of TEXT.')
+    measure.add_argument('--json', action='store_true', help='Return an array of text and width pairs.')
 
-    wrap = subparsers.add_parser('wrap', help='Wrap one paragraph.')
+    wrap = subparsers.add_parser('wrap', help='Wrap one paragraph.', epilog=measurement_help)
     wrap.add_argument('text', metavar='TEXT', nargs='?')
-    wrap.add_argument('--stdin', action='store_true')
+    wrap.add_argument('--stdin', action='store_true', help='Read one UTF-8 paragraph instead of TEXT.')
+    wrap.add_argument(
+        '--json', action='store_true', help='Return an object with lines, widths, max_width and height.',
+    )
     wrap.add_argument('--max-width', type=_positive_float, required=True)
     wrap.add_argument('--x', type=_bounded_float, required=True)
     wrap.add_argument('--dy', type=_positive_float, required=True)
     wrap.add_argument('--y', type=_bounded_float)
 
-    box = subparsers.add_parser('box', help='Calculate text-block bounds.')
-    box.add_argument('text', metavar='TEXT', nargs='*')
+    box = subparsers.add_parser('box', help='Calculate text-block bounds.', epilog=measurement_help)
+    box.add_argument(
+        'text', metavar='TEXT', nargs='*', help='One TEXT per line or use --width. No --stdin for box.',
+    )
+    box.add_argument(
+        '--json', action='store_true', help='Return a bounds object with x, y, width, height, top and bottom.',
+    )
     box.add_argument('--x', type=_bounded_float, required=True)
     box.add_argument('--y', type=_bounded_float, required=True)
     box.add_argument('--lines', type=_positive_int, required=True)
@@ -1171,14 +1224,14 @@ def build_parser() -> argparse.ArgumentParser:
         action='append',
         type=_role_argument,
         default=[],
-        metavar='NAME:FAMILY:SIZE[:bold]',
-        help='Typography role to calibrate, e.g. body:"Microsoft YaHei":20; '
-             'repeatable. Adds or overrides that role whether or not '
+        metavar=_ROLE_METAVAR,
+        help='Typography role to calibrate, e.g. body:"Microsoft YaHei":20:700. '
+             f'WEIGHT accepts {", ".join(_WEIGHTS)}. '
+             'Repeatable. Adds or overrides that role whether or not '
              'spec_lock.md exists (FAMILY replaces the role\'s font stack).',
     )
     calibrate.add_argument('--json', action='store_true')
     for command in (measure, wrap, box):
-        command.add_argument('--json', action='store_true')
         _add_style_arguments(command)
     return parser
 

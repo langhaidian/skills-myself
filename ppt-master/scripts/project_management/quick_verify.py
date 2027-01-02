@@ -23,12 +23,15 @@ import sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from config import CANVAS_FORMATS
 from pptx_effects import PICTURE_CONTROLS, TEXT_ARCH
-from project_utils import missing_design_error
+from pptx_embedded_fonts import FONT_EMBED_MODES
+from project_utils import initialized_canvas, missing_design_error
 from slide_roster import discover_slide_svgs
 from svg_to_pptx.animation_config import resolve_animation_config_source
 from svg_to_pptx.pptx_package.export_artifacts import DRAFT, REPORT
 from svg_to_pptx.pptx_package.playback_options import add_playback_arguments
+from pptx_to_svg.preset_shorthand import CONNECT_SHORTHAND_ATTR
 from svg_xml import BOOLEAN_ATTR, COMPONENT_ATTR, DIAGRAM_ATTR, MERMAID_ATTR, VISUAL_SPEC_ATTR
 
 from .commands import script_command
@@ -40,6 +43,7 @@ _EXPANDERS = {
     COMPONENT_ATTR: "svg_components",
     BOOLEAN_ATTR: "shape_boolean_svg",
     "data-pptx-preset": "preset_shape_svg",
+    CONNECT_SHORTHAND_ATTR: "preset_shape_svg",
     MERMAID_ATTR: "mermaid_to_svg",
     DIAGRAM_ATTR: "diagram_fragment_svg",
     VISUAL_SPEC_ATTR: "data_visual_svg",
@@ -52,6 +56,7 @@ _TEXT_FLOW_SWITCHES = {
     "--reflow-text": "Enable text reflow in the draft",
     "--no-merge": "Keep separate text lines in the draft",
 }
+_KEEP_ZERO_CARRIERS = frozenset({"icons", "preset_shapes", "chart", "table"})
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -68,6 +73,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         text_flow.add_argument(flag, action="store_true", help=help_text)
     add_playback_arguments(parser, draft=True)
     parser.add_argument("--image-sizing", choices=("cap", "display"), help="Draft image sizing mode")
+    parser.add_argument("--font-embed", choices=FONT_EMBED_MODES, help="Embed catalog fonts (default: subset)")
+    parser.add_argument("--no-font-download", action="store_true", help="Use only cached catalog fonts")
     parser.add_argument("--skip-preview", action="store_true", help="Skip LibreOffice rendering")
     parser.add_argument("--skip-expand", action="store_true", help="Skip scanning and expanding inline declarations")
     parser.add_argument("--json", action="store_true", help="Print one compact JSON receipt")
@@ -75,7 +82,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _export_options(args: argparse.Namespace) -> list[str]:
     switches = ("--native-charts-and-tables", *_TEXT_FLOW_SWITCHES, "--no-notes", "--no-animations",
-                "--with-notes", "--kiosk", "--use-narration-timings")
+                "--with-notes", "--kiosk", "--use-narration-timings", "--no-font-download")
     flags = [flag for flag in switches if getattr(args, flag[2:].replace("-", "_"))]
     values = {
         "-a": args.animation, "-t": args.transition, "--image-sizing": args.image_sizing,
@@ -84,7 +91,7 @@ def _export_options(args: argparse.Namespace) -> list[str]:
         "--animation-stagger": args.animation_stagger, "--animation-config": args.animation_config,
         "--narration-audio-dir": args.narration_audio_dir, "--recorded-narration": args.recorded_narration,
         "--narration-padding": args.narration_padding, "--narration-start-floor": args.narration_start_floor,
-        "--inherit-motion-from": args.inherit_motion_from,
+        "--inherit-motion-from": args.inherit_motion_from, "--font-embed": args.font_embed,
     }
     for flag, value in values.items():
         if value is not None:
@@ -125,7 +132,7 @@ def _scan_slides(slides: list[Path], *, skip_expand: bool) -> tuple[list[str], d
                 effects.add(name)
         for name in effects:
             pages[name].append(page)
-    scripts = [script for marker, script in expanders.items() if marker in found]
+    scripts = list(dict.fromkeys(script for marker, script in expanders.items() if marker in found))
     return scripts, {name: ids for name, ids in pages.items() if ids}
 
 
@@ -300,6 +307,8 @@ def _compact_warnings_detail(receipt: dict, report: dict) -> tuple[list[dict], b
             "files": files,
             "sample": _truncate_text(sample, 140, flags, separator=separator),
         }
+        if entry.get("advisory") and "page_count" in entry:
+            record.update(advisory=True, page_count=entry["page_count"])
         compact.append(record)
     return compact, flags.get("truncated", False)
 
@@ -314,6 +323,8 @@ def _json_receipt(summary: dict) -> str:
     checker = summary.get("checker") or {}
     warnings = checker.get("warning_summary") or []
     typography = checker.get("typography") or {}
+    delivery = summary.get("delivery") or {}
+    fonts = delivery.get("fonts") or {}
 
     def encode() -> str:
         return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
@@ -355,9 +366,12 @@ def _json_receipt(summary: dict) -> str:
     if over_budget() and "framing" in checker:
         checker.pop("framing")
         mark_truncated()
+    if over_budget() and "sample" in fonts:
+        fonts.pop("sample")
+        mark_truncated()
     for entry in reversed(warnings):
         trim(entry.get("files") or [], 1)
-    trim((summary.get("delivery") or {}).get("wraps") or [], 1)
+    trim(delivery.get("wraps") or [], 1)
     trim(warnings, 2)
     trim(checker.get("font_notes") or [], 1)
     page_lists = ("densest_slides", "smallest_slides")
@@ -393,10 +407,13 @@ def _json_receipt(summary: dict) -> str:
     if summary.get("error"):
         summary["error"] = _truncate_text(summary["error"], 180)
         output = encode()
+    if over_budget() and "mechanical_fix_cmd" in checker:
+        checker.pop("mechanical_fix_cmd")
+        output = encode()
     if over_budget() and warnings:
         checker.pop("warning_summary")
         output = encode()
-    for key in ("contact_sheet", "postflight", "draft_pptx", "publish_command"):
+    for key in ("contact_sheet", "postflight", "draft_pptx"):
         if summary.get(key) and over_budget():
             summary[key] = None
             output = encode()
@@ -407,15 +424,37 @@ def _json_receipt(summary: dict) -> str:
         summary.pop("native_objects", None)
         if summary.get("error"):
             summary["error"] = _truncate_text(summary["error"], 64)
+        if checker.get("fix_hint"):
+            checker["fix_hint"] = _truncate_text(checker["fix_hint"], 64)
         output = encode()
+    # Keep the command intact even when an optional nested report is unbounded.
+    if over_budget():
+        summary = {key: summary[key] for key in (
+            "status", "failed_step", "error", "slide_count", "publish_command", "truncated",
+        ) if key in summary}
+        if delivery:
+            summary["delivery"] = {key: delivery[key] for key in (
+                "status", "blockers", "warnings", "fonts",
+            ) if key in delivery}
+        output = encode()
+    if over_budget():
+        summary["publish_command"] = None
+        output = encode()
+    if over_budget():
+        return json.dumps({"status": "passed" if summary.get("status") == "passed" else "failed", "truncated": True})
     return output
 
 
 def _check(project: Path, summary: dict, mode_flags: tuple[str, ...]) -> None:
     if not (project / "svg_output").is_dir():
         raise RuntimeError(f"Expected a project with an svg_output directory at {project}")
+    format_flags: tuple[str, ...] = ()
+    if "--quick-generate" in mode_flags and "--format" not in mode_flags:
+        pinned = initialized_canvas(project)
+        if pinned and pinned in CANVAS_FORMATS:
+            format_flags = ("--format", pinned)
     receipt = _run(
-        "svg_quality_checker.py", project, *mode_flags, "--canonical-authoring",
+        "svg_quality_checker.py", project, *mode_flags, *format_flags, "--canonical-authoring",
         "--stage", "final", "--receipt", "json", receipt=True, summary=summary,
     )
     path = project / "validation/svg_quality_report.json"
@@ -431,7 +470,14 @@ def _check(project: Path, summary: dict, mode_flags: tuple[str, ...]) -> None:
         "errors": counts.get("file_errors", counts["errors"]),
         "warnings": counts.get("file_warnings", counts["warnings"]),
         "p50_pt": typo.get("p50_pt"),
-        "carriers": {name: count for name, count in totals.items() if count},
+        "carriers": {
+            name: count for name, count in totals.items()
+            if count or (
+                name in _KEEP_ZERO_CARRIERS
+                and isinstance(count, int)
+                and not isinstance(count, bool)
+            )
+        },
     }
     if framing := carriers.get("framing"):
         compact_framing: dict = {
@@ -468,11 +514,19 @@ def _check(project: Path, summary: dict, mode_flags: tuple[str, ...]) -> None:
         issue["message"] for issue in report.get("project_issues", {}).get("illustration", [])
         if issue.get("kind") == "quick_image_task"
     ]
-    if tasks:
-        summary["checker"]["unfinished_image_tasks"] = len(tasks)
-        raise RuntimeError(" | ".join(_take(tasks, 3, summary)))
-    if receipt["status"] != "passed" or counts["errors"]:
+    if tasks or receipt["status"] != "passed" or counts["errors"]:
         blocking = receipt.get("blocking", [])
+        for item in blocking:
+            hint = item.get("fix_hint")
+            if isinstance(hint, str) and hint.strip():
+                checker_summary["fix_hint"] = _truncate_text(hint.strip(), 220, summary)
+                break
+        command = receipt.get("mechanical_fix_cmd")
+        if isinstance(command, str) and command.strip():
+            checker_summary["mechanical_fix_cmd"] = command
+        if tasks:
+            checker_summary["unfinished_image_tasks"] = len(tasks)
+            raise RuntimeError(" | ".join(_take(tasks, 3, summary)))
         errors = []
         for item in _take(blocking, 3, summary):
             raw_item = f"{item['file'] or 'project'} [{item['rule']}] {item['message']}"
@@ -503,7 +557,7 @@ def _postflight(project: Path) -> tuple[dict, int | None, dict[str, int]]:
     }, notes_count, exported_native
 
 
-def _preview(draft: Path, skip: bool, summary: dict) -> list[str]:
+def _preview(draft: Path, skip: bool, summary: dict, *, check_motion: bool) -> list[str]:
     if skip:
         summary["preview_status"] = "skipped"
         return []
@@ -512,10 +566,12 @@ def _preview(draft: Path, skip: bool, summary: dict) -> list[str]:
     if not pptx_preview._find_soffice():
         summary["preview_status"] = "skipped_no_libreoffice"
         return []
-    preview = _run("pptx_preview.py", draft, "--odp", "--json", receipt=True, summary=summary)
+    options = ["--odp"] if check_motion else []
+    preview = _run("pptx_preview.py", draft, *options, "--json", receipt=True, summary=summary)
     if preview.get("status") == "failed":
         raise RuntimeError(preview.get("error") or "Preview failed")
-    for key in ("pdf", "odp", "contact_sheet"):
+    formats = ("pdf", "odp") if check_motion else ("pdf",)
+    for key in (*formats, "contact_sheet"):
         if not Path(preview[key]).is_file():
             raise RuntimeError(f"Missing preview output {preview[key]}")
     summary["preview_status"] = "passed"
@@ -523,20 +579,69 @@ def _preview(draft: Path, skip: bool, summary: dict) -> list[str]:
     if preview.get("chartex_slides"):
         for key in ("chartex_slides", "chartex_svg_previews", "chartex_preview_note"):
             summary[key] = preview[key]
-    return ["--pdf", preview["pdf"], "--odp", preview["odp"]]
+    return [arg for key in formats for arg in (f"--{key}", preview[key])]
+
+
+def _delivery_fonts(path: Path, result: dict, summary: dict) -> dict:
+    """Combine the receipt's export settings with the checker's per-slot diagnostics."""
+    try:
+        receipt = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        receipt = {}  # A failed check may only have stdout diagnostics.
+    mode = receipt.get("font_embed") or result.get("font_embed", "subset")
+    embedded = result.get("embedded_fonts") or receipt.get("embedded_fonts") or {}
+    warnings = list(receipt.get("font_warnings") or result.get("font_warnings") or [])
+    gaps = []
+    for item in result.get("issues", []):
+        code = item["code"]
+        if code in ("font_glyph_coverage", "embedded_font_missing_glyph"):
+            gaps.append(item)
+        elif code.startswith("font_"):
+            warnings.append(", ".join(item.get("faces", [])) or item["message"])
+    if not (embedded.get("part_count") or mode != "subset" or warnings or gaps):
+        return {}
+    fonts = {
+        "mode": mode, "families": len(embedded.get("families", [])),
+        "parts": embedded.get("part_count", 0), "kb": round(embedded.get("bytes", 0) / 1024),
+    }
+    if warnings:
+        fonts["warnings"] = len(warnings)
+    if gaps:
+        fonts["missing_glyphs"] = sum(item["count"] for item in gaps)
+        first = gaps[0]
+        pages = ",".join(map(str, _take(first["pages"], 3, summary)))
+        if len(first["pages"]) > 3:
+            pages += "…"
+        sample = f"p{pages} {first['family']} ({first['slot']}): {first['sample']}"
+    elif warnings:
+        sample = warnings[0].removeprefix("font_embedding=")
+    if gaps or warnings:
+        fonts["sample"] = _truncate_text(" ".join(sample.split()), 96, summary)
+    return fonts
 
 
 def _delivery(draft: Path, renders: list[str], summary: dict) -> None:
     path = draft.with_name("delivery_receipt.json")
     report = draft.with_name(REPORT.name)
     source = ["--source-report", report] if report.is_file() else []
-    result = _run(
-        "pptx_delivery_check.py", draft, "--receipt-out", path, "--json", *source, *renders,
-        receipt=True, summary=summary,
-    )
+    try:
+        result = _run(
+            "pptx_delivery_check.py", draft, "--receipt-out", path, "--json", *source, *renders,
+            receipt=True, summary=summary,
+        )
+    finally:
+        if "--odp" in renders:
+            # Only the verifier's own round-trip file is disposable.
+            odp = draft.with_suffix(".odp")
+            try:
+                odp.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"Warning: could not remove {odp}: {exc}", file=sys.stderr)
     summary["delivery"] = {
         "status": result["status"], "blockers": result["blocking_count"], "warnings": result["warning_count"],
     }
+    if fonts := _delivery_fonts(path, result, summary):
+        summary["delivery"]["fonts"] = fonts
     reconciliation = result.get("source_reconciliation")
     if reconciliation and reconciliation["status"] != "skipped":
         summary["delivery"]["source_reconciliation"] = reconciliation
@@ -653,12 +758,18 @@ def _verify(args: argparse.Namespace) -> dict:
             summary["notes"]["status"] = "disabled" if args.no_notes else "absent"
 
         step = "animations"
-        if not args.no_animations and (project / (config or "animations.json")).is_file():
+        sidecar = config if config is not None else "animations.json"
+        if not args.no_animations and (project / sidecar).is_file():
             options = ("-c", config) if config is not None else ()
             _run("animation_config.py", "validate", project, *options, summary=summary)
             summary["animations"] = "passed"
-        elif not args.no_animations and (motion == "enabled" or args.with_animations or config is not None):
-            raise RuntimeError(f"Custom Animations enabled. Missing {config or 'animations.json'}.")
+        elif config is not None:
+            raise RuntimeError(f"Missing animation config {config!r}. Supply an existing file even with -a none.")
+        elif not args.no_animations and args.animation != "none" and (motion == "enabled" or args.with_animations):
+            raise RuntimeError(
+                "Custom Animations enabled. Missing animations.json. Provide it for --with-animations, "
+                "use -a none for transitions only, or use --no-animations for fully static slides."
+            )
         else:
             summary["animations"] = "disabled" if args.no_animations or args.animation == "none" else "absent"
 
@@ -673,18 +784,37 @@ def _verify(args: argparse.Namespace) -> dict:
         carriers = (summary.get("checker") or {}).get("carriers") or {}
         decl_charts = int(carriers.get("chart") or 0)
         decl_tables = int(carriers.get("table") or 0)
-        if decl_charts or decl_tables or exported_native["charts"] or exported_native["tables"]:
+        from visualization_layout.verify_charts import scan_unannotated_visuals
+
+        unannotated = scan_unannotated_visuals(slides)
+        unann_items = [
+            f"{row['page']}#{row['key']} (chart)" for row in unannotated["charts"]
+        ] + [
+            f"{row['page']}#{row['key']} (table)" for row in unannotated["tables"]
+        ]
+        if decl_charts or decl_tables or exported_native["charts"] or exported_native["tables"] or unann_items:
             native_receipt: dict = {
                 "declared": {"charts": decl_charts, "tables": decl_tables},
                 "activated": bool(args.native_charts_and_tables),
                 "exported": exported_native,
             }
+            advisories: list[str] = []
             if (decl_charts or decl_tables) and not args.native_charts_and_tables:
-                native_receipt["advisory"] = (
+                advisories.append(
                     f"SVG declares {decl_charts} chart(s) and {decl_tables} table(s), exported as shapes "
                     "because --native-charts-and-tables was omitted; rerun with --native-charts-and-tables "
                     "if editable Excel charts/tables are intended."
                 )
+            if unann_items:
+                native_receipt["unannotated"] = unann_items[:6]
+                sample = ", ".join(unann_items[:4])
+                extra = f" (+{len(unann_items) - 4} more)" if len(unann_items) > 4 else ""
+                advisories.append(
+                    f"hand-drawn data visual(s) without native payload: {sample}{extra}; "
+                    "consider data_visual_svg.py for natively editable Excel/PowerPoint objects."
+                )
+            if advisories:
+                native_receipt["advisory"] = " | ".join(advisories)
             summary["native_objects"] = native_receipt
         if embedded_notes is not None:
             if summary["notes"]["status"] == "split":
@@ -693,7 +823,12 @@ def _verify(args: argparse.Namespace) -> dict:
                 summary["notes"] = {"status": "embedded", "pages": embedded_notes}
 
         step = "preview"
-        renders = _preview(draft, args.skip_preview, summary)
+        # A sidecar or inherited settings can supply per-slide motion even with -t none.
+        check_motion = not args.no_animations and (
+            args.transition != "none" or args.animation not in (None, "none")
+            or summary["animations"] == "passed" or args.inherit_motion_from is not None
+        )
+        renders = _preview(draft, args.skip_preview, summary, check_motion=check_motion)
         step = "delivery"
         _delivery(draft, renders, summary)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:
@@ -708,7 +843,10 @@ def _verify(args: argparse.Namespace) -> dict:
             summary["preview_status"] = "failed"
     else:
         summary["status"] = "passed"
-        summary["publish_command"] = script_command("svg_to_pptx.py", project.as_posix(), "--publish-draft")
+        font_flags = ("--font-embed", args.font_embed) if args.font_embed not in (None, "subset") else ()
+        summary["publish_command"] = script_command(
+            "svg_to_pptx.py", project.as_posix(), "--publish-draft", *font_flags,
+        )
     return summary
 
 
@@ -725,6 +863,10 @@ def run(args: argparse.Namespace) -> int:
                     continue
                 if key in {"chartex_svg_previews", "chartex_preview_note"}:
                     continue
+                if key == "delivery" and "fonts" in value:
+                    value = value.copy()
+                    fonts = value.pop("fonts")
+                    print("[FONTS] " + " ".join(f"{name}={item}" for name, item in fonts.items()))
                 if key == "postflight":
                     print(f"[POSTFLIGHT] status={value['status']} quality_gate={value['quality_gate']} "
                           f"slides={value['slides']} warning_categories={len(value['warning_categories'])}")

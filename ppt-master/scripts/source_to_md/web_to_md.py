@@ -29,9 +29,6 @@ TLS fingerprint handling:
 
     Install for WeChat / Chinese-portal coverage:
         pip install curl_cffi
-
-    If curl_cffi is unavailable on your platform, the Node.js counterpart
-    (scripts/source_to_md/web_to_md.cjs) remains available as a fallback.
 """
 
 from __future__ import annotations
@@ -51,7 +48,7 @@ import time
 from dataclasses import dataclass
 from email.message import Message
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from urllib.request import Request
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
@@ -61,7 +58,12 @@ if str(_SCRIPTS_DIR) not in sys.path:
 from console_encoding import configure_utf8_stdio  # noqa: E402
 from _batch import unique_output_path  # noqa: E402
 from _text_encoding import (  # noqa: E402
-    bom_encoding, content_type_charset, declared_html_charset, decode_charset, normalized_charset,
+    bom_encoding,
+    content_type_charset,
+    declared_html_charset,
+    decode_charset,
+    decode_text_source,
+    normalized_charset,
 )
 from _dispatcher import (  # noqa: E402
     DOC_SUFFIXES,
@@ -75,6 +77,12 @@ from _conversion_profile import (  # noqa: E402
     profile_path_for,
     record_source_url,
     write_conversion_profile_best_effort,
+)
+from _image_validation import (  # noqa: E402
+    detect_image_format,
+    image_manifest_format,
+    read_bounded_response,
+    sanitize_url_for_log,
 )
 
 configure_utf8_stdio()
@@ -115,7 +123,14 @@ except ImportError:
 
 def _validate_public_url(url: str) -> tuple[str, list]:
     """Apply the web converter's explicit intranet opt-in to URL checks."""
-    return public_http.validate_url(url, allow_private_hosts=CONFIG["allow_private_hosts"])
+    try:
+        return public_http.validate_url(url, allow_private_hosts=CONFIG["allow_private_hosts"])
+    except _UnsafeUrlError as exc:
+        if not CONFIG["allow_private_hosts"] and "non-public URL target" in str(exc):
+            raise _UnsafeUrlError(
+                f"{exc} Pass --allow-private-hosts only for explicitly trusted hosts."
+            ) from exc
+        raise
 
 
 def _curl_http_get(url: str, *, headers: dict | None, timeout: float | None,
@@ -249,7 +264,7 @@ def _decode_response_text(response) -> str:
         declared.append(enc)
         try:
             return decode_charset(raw, enc)
-        except UnicodeDecodeError:
+        except UnicodeError:
             continue
 
     candidates = []
@@ -268,12 +283,13 @@ def _decode_response_text(response) -> str:
     for enc in candidates:
         try:
             text = decode_charset(raw, enc)
-        except UnicodeDecodeError:
+        except UnicodeError:
             continue
         decoded.append((_decode_quality_score(text), enc, text))
 
     if decoded:
-        decoded.sort(key=lambda item: item[0])
+        # requests defaults text/* to ISO-8859-1 even without a declaration.
+        decoded.sort(key=lambda item: (item[0], item[1] != "utf-8"))
         return decoded[0][2]
 
     # Every strict decode failed: the page carries a few bad bytes. Keep the
@@ -283,7 +299,7 @@ def _decode_response_text(response) -> str:
     for enc in declared + [enc for enc in candidates if enc not in declared]:
         try:
             text = decode_charset(raw, enc, errors="replace")
-        except LookupError:
+        except (LookupError, UnicodeError):
             continue
         lossy.append((_decode_quality_score(text), enc, text))
     if lossy:
@@ -427,6 +443,11 @@ def build_image_filename(abs_url: str, seq: int, content_type: str | None = None
             "image/png": ".png",
             "image/gif": ".gif",
             "image/webp": ".webp",
+            "image/svg+xml": ".svg",
+            "image/bmp": ".bmp",
+            "image/tiff": ".tif",
+            "image/x-icon": ".ico",
+            "image/avif": ".avif",
         }
         ext = ext_map.get(ctype, "")
     if not ext:
@@ -448,7 +469,7 @@ def resolve_content_image_url(img: Tag, page_url: str) -> str | None:
         if not isinstance(value, str):
             continue
         src = value.strip()
-        if not src or src.startswith(("data:", "javascript:", "blob:", "#")):
+        if not src or src.lower().startswith(("data:", "javascript:", "blob:", "#")):
             continue
         _check_url_characters(src)
         resolved = urljoin(page_url, src)
@@ -513,6 +534,20 @@ def rewrite_images_to_remote_urls(content_element: Tag | None, page_url: str) ->
     )
 
 
+def _webp_as_png(body: bytes) -> bytes | None:
+    """Encode static WebP as PNG, keeping the original on animation or failure."""
+    try:
+        with Image.open(io.BytesIO(body)) as source:
+            if getattr(source, "is_animated", False):
+                return None
+            with ImageOps.exif_transpose(source) as image, io.BytesIO() as png:
+                image.save(png, "PNG", optimize=False)
+                return png.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        print(f"   [WARN] Failed to convert webp: {exc}, saving as-is", file=sys.stderr)
+        return None
+
+
 def download_and_rewrite_images(
     content_element: Tag | None,
     page_url: str,
@@ -528,103 +563,77 @@ def download_and_rewrite_images(
         return 0
 
     os.makedirs(image_dir, exist_ok=True)
-    pending = selected.copy() if selected is not None else None
-    downloaded = {}
+    downloaded: dict[str, str | None] = {}
     manifest_by_filename: dict[str, dict[str, object]] = {}
     saved = 0
 
     for idx, img in enumerate(images):
-        if pending is None:
-            abs_url = resolve_content_image_url(img, page_url)
-            if abs_url is None:
-                continue
-        else:
-            # Candidate discovery already resolved lazy and relative URLs against <base>.
-            abs_url = img.get("src", "").partition("#")[0]
-            if abs_url not in pending and abs_url not in downloaded:
-                continue
-            pending.discard(abs_url)  # Do not retry a failed URL for every occurrence.
-        content_type = ""
-        converted_from = ""
+        # Candidate discovery already resolved selected images against <base>.
+        source_url = (img.get("src") if selected is not None
+                      else resolve_content_image_url(img, page_url))
+        if not source_url:
+            continue
+        abs_url, separator, fragment = source_url.partition("#")
+        if selected is not None and abs_url not in selected:
+            continue
         if abs_url in downloaded:
             saved_name = downloaded[abs_url]
+            if saved_name is None:
+                continue
         else:
+            downloaded[abs_url] = None  # Do not retry failed downloads for other fragments.
             try:
                 resp = _http_get(
                     abs_url,
                     headers={"User-Agent": CONFIG["user_agent"]},
                     timeout=timeout if timeout is not None else CONFIG["timeout"],
                     verify=not CONFIG["insecure"],
+                    stream=True,
                 )
-                resp.raise_for_status()
-                filename = build_image_filename(
-                    abs_url, idx, resp.headers.get("Content-Type"))
+                try:
+                    resp.raise_for_status()
+                except Exception:
+                    close = getattr(resp, "close", None)
+                    if callable(close):
+                        close()
+                    raise
+                raw_content_type = resp.headers.get("Content-Type", "")
+                body = read_bounded_response(resp)
+                detected_ext, _, invalid_payload = detect_image_format(body, raw_content_type)
+                if invalid_payload or not detected_ext:
+                    print(f"   [WARN] Skip image {sanitize_url_for_log(abs_url)}: {invalid_payload}",
+                          file=sys.stderr)
+                    continue
+                filename = build_image_filename(abs_url, idx, raw_content_type)
 
-                # Check if image is webp and convert to png
+                # Align extension with verified payload bytes (e.g. SVG at an extensionless URL).
                 stem, ext = os.path.splitext(filename)
-                content_type = resp.headers.get("Content-Type", "").lower()
-                is_webp = ext.lower() == ".webp" or "webp" in content_type
-
-                if is_webp and PILLOW_AVAILABLE:
-                    # Convert webp to png (optimized)
-                    try:
-                        img_data = io.BytesIO(resp.content)
-                        with Image.open(img_data) as source:
-                            pil_image = ImageOps.exif_transpose(source)
-
-                        # Update filename to .png
+                if ext.lower() != detected_ext and not (ext.lower() == ".jpeg" and detected_ext == ".jpg"):
+                    filename = f"{stem}{detected_ext}"
+                content_type = raw_content_type.lower()
+                converted_from = ""
+                if detected_ext == ".webp" and PILLOW_AVAILABLE:
+                    png = _webp_as_png(body)
+                    if png is not None:
                         converted_from = filename
                         filename = f"{stem}.png"
-                        local_path = os.path.join(image_dir, filename)
+                        body = png
 
-                        # Avoid accidental overwrites if filenames collide
-                        counter = 1
-                        while os.path.exists(local_path):
-                            local_path = os.path.join(
-                                image_dir, f"{stem}_{counter}.png")
-                            filename = os.path.basename(local_path)
-                            counter += 1
-
-                        # Save as PNG directly (Pillow auto-converts, no need for explicit mode conversion)
-                        pil_image.save(local_path, 'PNG', optimize=False)
-                        pil_image.close()
-                        print(f"   [INFO] Converted webp to png: {filename}")
-                    except Exception as convert_err:
-                        print(
-                            f"   [WARN] Failed to convert webp: {convert_err}, saving as-is")
-                        local_path = os.path.join(image_dir, filename)
-                        counter = 1
-                        stem, ext = os.path.splitext(filename)
-                        while os.path.exists(local_path):
-                            local_path = os.path.join(
-                                image_dir, f"{stem}_{counter}{ext}")
-                            filename = os.path.basename(local_path)
-                            counter += 1
-                        with open(local_path, "wb") as f:
-                            f.write(resp.content)
-                else:
-                    local_path = os.path.join(image_dir, filename)
-
-                    # Avoid accidental overwrites if filenames collide
-                    counter = 1
-                    stem, ext = os.path.splitext(filename)
-                    while os.path.exists(local_path):
-                        local_path = os.path.join(
-                            image_dir, f"{stem}_{counter}{ext}")
-                        filename = os.path.basename(local_path)
-                        counter += 1
-
-                    with open(local_path, "wb") as f:
-                        f.write(resp.content)
-                downloaded[abs_url] = filename
-                saved_name = filename
+                local_path = Path(image_dir) / filename
+                counter = 1
+                while local_path.exists():
+                    local_path = local_path.with_name(f"{stem}_{counter}{local_path.suffix}")
+                    counter += 1
+                local_path.write_bytes(body)
+                if converted_from:
+                    print(f"   [INFO] Converted webp to png: {local_path.name}")
+                saved_name = local_path.name
+                downloaded[abs_url] = saved_name
                 manifest_by_filename[saved_name] = {
                     "index": len(manifest_by_filename) + 1,
                     "filename": saved_name,
                     "original_filename": converted_from or saved_name,
-                    "asset_kind": "bitmap",
-                    "svg_renderable": True,
-                    "pptx_native_supported": True,
+                    **image_manifest_format(local_path.suffix),
                     "source_kind": "web_image",
                     "source_url": abs_url,
                     "source_page_url": page_url,
@@ -634,20 +643,21 @@ def download_and_rewrite_images(
                 saved += 1
             except _UnsafeUrlError:
                 raise
-            except Exception as e:
-                print(f"   [WARN] Skip image {abs_url}: {e}")
+            except (OSError, ValueError) as exc:
+                print(f"   [WARN] Skip image {sanitize_url_for_log(abs_url)}: {exc}",
+                      file=sys.stderr)
                 continue
 
         # Markdown links are URL paths; os.path.join would emit "\" on Windows.
         rel_path = f"{rel_prefix}/{saved_name}" if rel_prefix else saved_name
-        img["src"] = rel_path
+        img["src"] = quote(rel_path, safe="/") + separator + fragment
         manifest_item = manifest_by_filename.get(saved_name)
         if manifest_item is not None:
             occurrences = manifest_item.setdefault("occurrences", [])
             if isinstance(occurrences, list):
                 occurrences.append({
                     "occurrence_index": idx + 1,
-                    "source_url": abs_url,
+                    "source_url": source_url,
                     "alt_text": img.get("alt", ""),
                 })
                 manifest_item["usage_count"] = len(occurrences)
@@ -1217,6 +1227,27 @@ def _convert_remote_document(
     download_images: bool = True,
 ) -> tuple[bool, str, str | None, str | None]:
     """Save a downloaded document beside its Markdown and run its own converter."""
+    try:
+        import preflight
+
+        dep_report = preflight.check_environment(
+            profile=None,
+            sources=(f"remote{suffix}",),
+        )
+        if not dep_report.ok:
+            missing = ", ".join(
+                f"{item.package}{item.required_version or ''}"
+                for item in (*dep_report.missing, *dep_report.incompatible)
+            )
+            return (
+                False,
+                url,
+                f"Missing required dependency for remote {suffix} document: {missing}. "
+                f"Install with: {dep_report.install_command}",
+                None,
+            )
+    except ImportError:
+        pass
     stem = os.path.splitext(os.path.basename(urlparse(url).path))[0]
     output_path = output_file or os.path.join(
         CONFIG["output_dir"], f"{derive_base_name(stem, url)}.md",
@@ -1260,6 +1291,41 @@ def _meta_refresh_target(soup: BeautifulSoup, base_url: str) -> str | None:
 _AUTO_NAMED_OUTPUTS: set[Path] = set()
 
 
+def _detect_access_block_page(page_url: str, soup: BeautifulSoup) -> str | None:
+    """Detect short WeChat anti-bot/verification challenge pages so they fail closed."""
+    parsed = urlparse(page_url)
+    hostname = (parsed.hostname or "").lower()
+    if not (hostname == "weixin.qq.com" or hostname.endswith(".weixin.qq.com")):
+        return None
+    path = parsed.path.lower()
+    if "wappoc_appmsgcaptcha" in path or path == "/mp/verify" or path.startswith("/mp/verify/"):
+        return (
+            "WeChat verification/anti-bot page returned instead of article content; "
+            "wait a few minutes and retry"
+        )
+    js_content = soup.find(id="js_content")
+    if js_content is not None:
+        js_compact = re.sub(r"\s+", "", js_content.get_text(" "))
+        if len(js_compact) >= 40:
+            return None
+    visible = _page_visible_text(BeautifulSoup(str(soup), "html.parser"))
+    compact = re.sub(r"\s+", "", visible)
+    if len(compact) > 400:
+        return None
+    has_env_block = "环境异常" in compact and any(
+        cue in compact for cue in ("验证", "继续访问", "去验证", "安全")
+    )
+    has_rate_block = any(
+        cue in compact for cue in ("访问过于频繁", "操作频繁，请稍后再试", "操作过于频繁")
+    )
+    if has_env_block or has_rate_block:
+        return (
+            "WeChat verification/anti-bot page returned instead of article content; "
+            "wait a few minutes and retry"
+        )
+    return None
+
+
 def process_url(
     url: str,
     output_file: str | None = None,
@@ -1293,6 +1359,9 @@ def process_url(
                 raise ValueError("Image selection requires an HTML page")
             return _save_plain_text_document(url, html, output_file)
         soup = BeautifulSoup(html, 'html.parser')
+        blocked_reason = _detect_access_block_page(page_url, soup)
+        if blocked_reason:
+            raise RuntimeError(blocked_reason)
         base = soup.find('base', href=True)
         base_url = urljoin(page_url, base['href']) if base else page_url
         refresh_url = _meta_refresh_target(soup, base_url)
@@ -1482,14 +1551,14 @@ def main(argv: list[str] | None = None) -> int:
         targets.extend(args.urls)
 
     if args.file:
-        if os.path.exists(args.file):
-            with open(args.file, 'r', encoding='utf-8') as f:
-                lines = [l.strip() for l in f if l.strip()
-                         and not l.strip().startswith("#")]
-                targets.extend(lines)
-        else:
-            print(f"Error: File {args.file} not found", file=sys.stderr)
+        url_file = Path(args.file)
+        try:
+            content, _ = decode_text_source(url_file.read_bytes(), url_file)
+        except (OSError, ValueError) as exc:
+            print(f"Error reading URL list {url_file}: {exc}", file=sys.stderr)
             return 1
+        lines = (line.strip() for line in content.splitlines())
+        targets.extend(line for line in lines if line and not line.startswith("#"))
 
     if not targets:
         parser.print_usage(sys.stderr)

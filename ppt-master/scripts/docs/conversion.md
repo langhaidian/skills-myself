@@ -73,7 +73,7 @@ Useful options:
 - `-t pdf|doc|excel|pptx|web|markdown|text` forces a route when extension
   detection is not enough.
 - Local text conversion and project import share strict UTF-8 / GB18030
-  decoding, with UTF-8 and UTF-16 BOM detection. Undecodable bytes or binary
+  decoding, with UTF-8, UTF-16, and UTF-32 BOM detection. Undecodable bytes or binary
   control characters fail instead of producing replacement text; save the
   source as UTF-8 text and retry.
 - Office literal text is escaped before Markdown structures are composed:
@@ -167,7 +167,9 @@ Dependency:
 pip install PyMuPDF
 ```
 
-PyMuPDF is licensed under AGPL-3.0, with a commercial license available from Artifex. It is the only AGPL dependency in this repository and is imported only by this converter, so it can be left uninstalled when no PDF sources are involved. Anyone redistributing PPT Master together with its installed dependencies should review the AGPL terms first.
+PyMuPDF is licensed under AGPL-3.0, with a commercial license available from Artifex. It is the only AGPL dependency in this repository. It powers `pdf_to_md.py`, `pptx_delivery_check.py --pdf`, full PDF reference analysis and fallback PDF rendering/bookmark writing in `pptx_preview.py` when `pdftoppm` is absent. It can be skipped when these features are unnecessary. Review the AGPL terms before redistributing PPT Master with its installed dependencies.
+
+For visual guidance only, use [`inspect-reference`](./project.md#inspect-one-off-visual-references) directly. It skips Markdown conversion and supports raster analysis with Poppler when PyMuPDF is unavailable.
 
 ## `source_to_md/doc_to_md.py`
 

@@ -82,6 +82,17 @@ of being silently dropped. Marker type is `Native-normalized`; size is
 `Approximate` (`sm` / `med` / `lg`). For `markerUnits="userSpaceOnUse"`,
 the exporter converts lengths into effective stroke widths before sizing.
 
+On straight lines and single open paths of straight segments, the exporter
+caps automatic `triangle` ends per use (`lg` → `med` → `sm`). Matching ends
+stay symmetric. The budget reserves `max(2t, L/2)` of the total length and of
+each marked end's uninterrupted straight run after transforms, with estimated
+reach `2t/3t/5t` for `sm/med/lg` and effective base width `t = max(stroke, 2 pt)`
+(25,400 EMU) so thin lines do not retain oversized overlapping heads. Even
+below that budget, `sm` stays native. Imported and explicitly sized triangles
+(`marker_size` or shorthand `data-pptx-marker-size`) carry
+`data-pptx-fixed-marker-size="1"` on the marker and retain both buckets.
+Other end types, curves, compound paths and complex presets keep their sizes.
+
 PPTX import compatibility, tolerant recovery, strict-mode rejection, and
 diagnostic behavior are indexed in
 [`conversion.md`](conversion.md#import-compatibility-and-recovery-boundary).
@@ -707,6 +718,7 @@ cannot carry a direct or inherited `stroke-miterlimit`.
 
 | Property | Canonical authoring | Compatible input | DrawingML mapping / rejection boundary |
 |---|---|---|---|
+| `font-family` | `'Source Serif 4', 'Noto Serif SC', serif` | Valid unquoted names are accepted. A bare name with an invalid CSS identifier such as `Source Serif 4` triggers a warning because browsers ignore the whole declaration. | Live Preview quotes affected names in the response only. Native font selection and saved SVGs are unchanged. |
 | `font-weight` | `normal`, `bold`, or an exact integer hundred from `100` through `900` | `medium` → `500`; `semibold` → `600` | `normal` and `100..500` map to regular; `bold` and `600..900` map to `b="1"`; numeric weights are `Native-normalized` |
 | `font-style` | `normal` or `italic` | None | `italic` maps to `i="1"`; oblique, angle, relative, and CSS-wide values are invalid |
 | `text-anchor` | `start`, `middle`, or `end` on `<svg>`, `<g>`, or `<text>` | None | Maps to left/center/right paragraph alignment plus normalized frame position; invalid on `<tspan>` |

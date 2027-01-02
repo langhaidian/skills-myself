@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import get_type_hints
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -48,6 +49,18 @@ def _empty_result() -> dict:
 
 
 class SlideJumpReviewTests(unittest.TestCase):
+    def test_checker_annotations_resolve(self) -> None:
+        for function, parameter in (
+            (checker_module._canvas_surface_profile, 'canvas'),
+            (checker_module._non_slide_advisory_min_px, 'canvas_id'),
+            (SVGQualityChecker._check_body_readability, 'canvas'),
+            (SVGQualityChecker._check_hyperlinks, 'root'),
+        ):
+            with self.subTest(function=function.__name__):
+                hints = get_type_hints(function)
+                self.assertIn(parameter, hints)
+                self.assertIn('return', hints)
+
     def test_only_a_shared_numbered_group_needs_destination_review(self) -> None:
         def check(href, labels):
             with tempfile.TemporaryDirectory() as tmp:
@@ -457,6 +470,11 @@ class ReleaseQualityReceiptTests(unittest.TestCase):
             self.assertIn('shared top header 8/8 content pages', log)
             self.assertIn('non-rectangular visual pages 0', log)
 
+    def test_help_distinguishes_compact_receipt_from_full_diagnostics(self) -> None:
+        help_text = self._run_checker('--help')
+        self.assertIn('--receipt json prints only a compact receipt with report_path', help_text)
+        self.assertIn('diagnostics from the full JSON report at report_path', help_text)
+
     def test_compact_receipt_writes_exportable_report_and_keeps_early_separate(self) -> None:
         with tempfile.TemporaryDirectory(prefix="deck's receipt ") as tmp:
             project = Path(tmp)
@@ -486,6 +504,12 @@ class ReleaseQualityReceiptTests(unittest.TestCase):
             self.assertNotIn('files', receipt)
             self.assertNotIn('diagnostics', receipt)
             self.assertEqual(receipt['carriers']['pages'], 1)
+            for name in ('icons', 'preset_shapes'):
+                self.assertEqual(receipt['carriers']['totals'][name], 0)
+            for name in ('chart', 'table'):
+                self.assertEqual(receipt['carriers']['native_objects'][name], 0)
+            self.assertNotIn('filter_uses', receipt['carriers']['totals'])
+            self.assertNotIn('formula_block', receipt['carriers']['native_objects'])
             framing = receipt['carriers']['framing']
             for name in ('content_pages', 'shared_top_header_pages', 'non_rect_visual_pages'):
                 self.assertEqual(framing[name], 0)

@@ -114,7 +114,7 @@ Required per item: `filename`, `query`, `status`; optional: `query_variants`, `c
 4. Use the direct command above for an untried authoritative original or user-supplied link within §2's limits. Omit `--license` only for an unverified `manual` fallback. Use `--referer`, `--attribution` or `--archival` as needed ([`image.md`](../scripts/docs/image.md) § Direct URLs). Verify the file and reconcile the roster to `Sourced`.
 5. Otherwise mark `Needs-Manual` without acquisition-time interaction ([`image-base.md`](./image-base.md) §3). Guided Mode may continue to Step 6 with a placeholder. Quick Mode blocks direct export for required images.
 
-**Standalone thumbnail selection**: single-row search accepts `--save-candidates`, `--candidate-page N`, and `--promote candidate_XX.jpg [--batch <queries.json>]` (previews land in `images/candidates/<stem>/review/` leaving target and manifest untouched until promotion).
+**Standalone thumbnail selection**: single-row search accepts `--save-candidates`, `--candidate-page N`, and `--promote candidate_XX.jpg --filename <target> [--batch <queries.json>]` (or `--promote-batch - --batch <queries.json>` for multiple rows; previews land in `images/candidates/<stem>/review/` leaving target and manifest untouched until promotion).
 
 ---
 
@@ -132,7 +132,7 @@ For `license_tier: attribution-required`, every slide using the asset carries a 
 
 ## 8. Failure Handling & Handoff
 
-Extends [`image-base.md`](./image-base.md) §3 through the §5 replacement ladder (exhausted candidates → `Needs-Manual`; provider/network failures → retryable `Failed`; failed promoted original → `Needs-Selection`; exit codes in [`image.md`](../scripts/docs/image.md)). Never rewrite locked §VIII `Reference` after search; record actual details in `image_sources.json` (Executor enforces `license_tier` per §1 and §7; `svg_quality_checker.py` verifies author on `attribution-required` images and requires the CC license token in the same visible text block for CC licenses, while non-CC license terms and provider/source fidelity remain editorial checks).
+Extends [`image-base.md`](./image-base.md) §3 through the §5 replacement ladder (exhausted candidates → `Needs-Manual`; provider/network failures → retryable `Failed`; failed promoted original → `Needs-Selection`; exit codes in [`image.md`](../scripts/docs/image.md)). When a provider reports rate-limiting or temporary server busy (`HTTP 429`, `cirrussearch-too-busy-error`, `ratelimited`), switch providers, use already-fetched candidates, or replan within the workflow instead of writing custom scraping scripts or repeatedly retrying the throttled provider. Never rewrite locked §VIII `Reference` after search; record actual details in `image_sources.json` (Executor enforces `license_tier` per §1 and §7; `svg_quality_checker.py` verifies author on `attribution-required` images and requires the CC license token in the same visible text block for CC licenses, while non-CC license terms and provider/source fidelity remain editorial checks).
 
 ## 9. Task Completion Checkpoint
 

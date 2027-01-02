@@ -120,18 +120,40 @@ class QuickVerifyTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed" if expected else "passed")
         return result
 
-    def _publish(self, summary: dict) -> Path:
+    def _publish(self, summary: dict, *flags: str) -> Path:
         self.assertIsNone(summary["failed_step"])
         self.assertEqual(Path(summary["draft_pptx"]), self.draft)
         self.assertFalse((self.project / "exports").exists())
         command = shlex.split(summary["publish_command"])
-        self.assertEqual(command[1:], [(_SCRIPTS / "svg_to_pptx.py").as_posix(), self.project.as_posix(), "--publish-draft"])
+        self.assertEqual(command[1:], [
+            (_SCRIPTS / "svg_to_pptx.py").as_posix(), self.project.as_posix(), "--publish-draft", *flags,
+        ])
         verified = self.draft.read_bytes()
         result = subprocess.run([sys.executable, *command[1:]], capture_output=True, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         published, = (self.project / "exports").glob("*.pptx")
         self.assertEqual(published.read_bytes(), verified)
+        self.assertFalse(self.draft.exists())
+        self.assertTrue(self.receipt.is_file())
         return published
+
+    def test_font_modes_and_offline_flag_reach_draft_and_matching_publication(self) -> None:
+        self.failure = None
+        for mode in ("subset", "editable", "full", "none"):
+            with self.subTest(mode=mode), patch("subprocess.run", side_effect=self._simulate) as child:
+                summary = self._json("--skip-preview", "--font-embed", mode, "--no-font-download")
+                draft, = [call.args[0] for call in child.call_args_list if "--draft" in call.args[0]]
+                self.assertEqual(draft[draft.index("--font-embed") + 1], mode)
+                self.assertIn("--no-font-download", draft)
+                publish = shlex.split(summary["publish_command"])
+                flags = [] if mode == "subset" else ["--font-embed", mode]
+                self.assertEqual(publish[2:], [self.project.as_posix(), "--publish-draft", *flags])
+
+    def test_real_nondefault_font_mode_survives_receipt_and_publication(self) -> None:
+        flags = ("--font-embed", "editable")
+        result = self._json("--skip-preview", "--no-font-download", *flags)
+        self.assertEqual(result["delivery"]["fonts"], {"mode": "editable", "families": 0, "parts": 0, "kb": 0})
+        self._publish(result, *flags)
 
     def test_native_effects_by_page_survive_skip_expand_and_no_preview(self) -> None:
         from PIL import Image
@@ -332,6 +354,33 @@ class QuickVerifyTests(unittest.TestCase):
         with zipfile.ZipFile(self.draft) as archive:
             self.assertNotIn(b"<p:transition", archive.read("ppt/slides/slide1.xml"))
 
+    def test_explicit_none_allows_transitions_without_required_default_sidecar(self) -> None:
+        (self.project / "animations.json").unlink()
+        required = self._json("--skip-preview", "--with-animations", expected=1)
+        self.assertEqual(required["failed_step"], "animations")
+        for flag in ("--with-animations", "-a none", "--no-animations"):
+            self.assertIn(flag, required["error"])
+        self._compile(_DESIGN)
+        for flags in (("--mode", "quick", "--with-animations"), ("--mode", "guided")):
+            with self.subTest(flags=flags):
+                result = self._json("--skip-preview", *flags, "-a", "none")
+                self.assertEqual(result["animations"], "disabled")
+                with zipfile.ZipFile(self.draft) as archive:
+                    slide = archive.read("ppt/slides/slide1.xml")
+                    self.assertIn(b"<p:fade", slide)
+                    self.assertNotIn(b"<p:timing", slide)
+        result = self._json("--skip-preview", "-a", "none", "--animation-config", "missing.json", expected=1)
+        self.assertIn("missing.json", result["error"])
+
+    def test_help_distinguishes_custom_transition_only_and_static_modes(self) -> None:
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exit_code:
+            project_manager.main(["quick-verify", "--help"])
+        self.assertEqual(exit_code.exception.code, 0)
+        help_text = " ".join(out.getvalue().split())
+        self.assertIn("--with-animations Require animations.json", help_text)
+        self.assertIn("-a none for transitions only", help_text)
+        self.assertIn("--no-animations Export fully static slides", help_text)
+
     def test_static_guided_keeps_timing_but_ignores_deleted_group(self) -> None:
         sidecar = self.project / "animations.json"
         config = {"slides": {"01_sales": {
@@ -436,13 +485,45 @@ class QuickVerifyTests(unittest.TestCase):
             self.assertNotIn(b"<p:pic>", page)
 
     def test_real_checker_reports_blocker_and_never_exports(self) -> None:
-        self.slide.write_text(_SVG.replace('x="80"', 'x="1800"'), encoding="utf-8")
+        source = _SVG.replace('x="80"', 'x="1800"').replace('id="title"', 'id="title" fill="#182F42"')
+        self.slide.write_text(source, encoding="utf-8")
         result = self._json(expected=1)
         self.assertEqual(result["failed_step"], "checker")
         self.assertGreater(result["checker"]["errors"], 0)
         self.assertIn(self.slide.name, result["error"])
+        report = json.loads((self.project / "validation/svg_quality_report.json").read_text(encoding="utf-8"))
+        first = next(row for row in report["diagnostics"] if row["severity"] == "error")
+        self.assertEqual(result["checker"]["fix_hint"], first["fix_hint"])
+        command = shlex.split(result["checker"]["mechanical_fix_cmd"])
+        self.assertEqual(command[2:], [
+            str(self.project), "--quick-generate", "--canonical-authoring", "--stage", "final",
+            "--receipt", "json", "--fix-mechanical",
+        ])
+        self.assertEqual(self.slide.read_text(encoding="utf-8"), source)
         self.assertFalse(self.draft.exists())
         self.assertIsNone(result["publish_command"])
+
+    def test_first_nonempty_hint_survives_long_blockers_and_oversize_command(self) -> None:
+        report = {
+            "summary": {"passed": 0, "total": 1, "errors": 1, "warnings": 0},
+            "carrier_receipt": {"totals": {}},
+        }
+        (self.project / "validation/svg_quality_report.json").write_text(json.dumps(report), encoding="utf-8")
+        receipt = {
+            "status": "failed",
+            "blocking": [
+                {"file": self.slide.name, "rule": "text", "message": "错" * 400, "fix_hint": hint}
+                for hint in (None, "", "  ", "Reflow the text.", "Other fix.")
+            ],
+            "mechanical_fix_cmd": "python3 checker.py " + "长" * 900 + " --fix-mechanical",
+        }
+        with patch("project_management.quick_verify._run", return_value=receipt) as run:
+            result = self._json(expected=1)
+        run.assert_called_once()
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["checker"]["fix_hint"], "Reflow the text.")
+        self.assertNotIn("mechanical_fix_cmd", result["checker"])
+        self.assertIn(self.slide.name, result["error"])
 
     def _simulate(self, argv, **kwargs):
         """Model only the subprocess boundary, including separate stdout and stderr."""
@@ -467,9 +548,13 @@ class QuickVerifyTests(unittest.TestCase):
             (self.preview / "draft.report.json").write_text(json.dumps(report), encoding="utf-8")
         elif script == "pptx_preview":
             for key, name in (("contact_sheet", "contact_sheet.png"), ("odp", "draft.odp"), ("pdf", "draft.pdf")):
+                if key == "odp" and "--odp" not in argv:
+                    continue
                 (self.preview / name).touch()
                 data[key] = str(self.preview / name)
         elif script == "pptx_delivery_check":
+            if "--odp" in argv:
+                self.assertTrue(Path(argv[argv.index("--odp") + 1]).is_file())
             data = {
                 "status": "failed" if failed else "passed-with-advisories",
                 "blocking_count": int(failed), "warning_count": 1,
@@ -525,6 +610,39 @@ class QuickVerifyTests(unittest.TestCase):
         self.assertEqual(result["contact_sheet"], str(self.preview / "contact_sheet.png"))
         self.assertEqual(result["unpreviewed_effects"]["pages"], {"camera": [1]})
         self.assertEqual(result["delivery"], {"status": "passed-with-advisories", "blockers": 0, "warnings": 1})
+
+    def test_compact_warning_preserves_advisory_page_count_when_files_are_trimmed(self) -> None:
+        from project_management.quick_verify import _compact_warnings
+
+        entry = {
+            "rule": "backdrop_contrast", "advisory": True, "count": 12, "page_count": 6,
+            "files": [f"{i:02}.svg" for i in range(1, 7)], "sample": "Advisory on 6 pages, e.g. 01.svg",
+        }
+        compact, = _compact_warnings({"warning_summary": [entry]}, {})
+        self.assertEqual(compact, {**entry, "files": entry["files"][:4]})
+
+    def test_round_trip_is_temporary_and_only_requested_for_motion(self) -> None:
+        (self.project / "animations.json").unlink()
+        for flags, motion in (
+            (("--no-animations",), False), ((), True), (("-a", "none"), True),
+            (("-a", "none", "-t", "none"), False), (("-t", "none", "-a", "auto"), True),
+        ):
+            self.failure = None
+            with self.subTest(flags=flags), patch.object(pptx_preview, "_find_soffice", return_value="soffice"), \
+                    patch("subprocess.run", side_effect=self._simulate) as child:
+                self._json(*flags)
+                calls = {Path(c.args[0][1]).stem: c.args[0] for c in child.call_args_list}
+                for stage in ("pptx_preview", "pptx_delivery_check"):
+                    self.assertEqual("--odp" in calls[stage], motion)
+                self.assertIn("--pdf", calls["pptx_delivery_check"])
+                self.assertFalse(self.draft.with_suffix(".odp").exists())
+                self.assertTrue(self.draft.with_suffix(".pdf").is_file())
+        self.failure = "pptx_delivery_check"
+        with patch.object(pptx_preview, "_find_soffice", return_value="soffice"), \
+                patch("subprocess.run", side_effect=self._simulate):
+            self.assertEqual(self._json(expected=1)["failed_step"], "delivery")
+        self.assertFalse(self.draft.with_suffix(".odp").exists())
+        self.assertTrue(self.draft.is_file())
 
     def test_chartex_references_pass_through_without_changing_delivery_inputs(self) -> None:
         self.failure = None
@@ -739,6 +857,65 @@ class QuickVerifyTests(unittest.TestCase):
         self.assertEqual([row["rule"] for row in rows], rules)
         self.assertEqual(rows[1]["sample"], "Gap 2.5px")
 
+    def test_font_receipt_combines_embedded_parts_warnings_and_glyph_counts(self) -> None:
+        from project_management.quick_verify import _delivery
+
+        receipt = {"font_embed": "subset", "embedded_fonts": {
+            "families": ["Inter", "IBM Plex Mono"], "part_count": 3, "bytes": 343836,
+        }}
+        self.receipt.write_text(json.dumps(receipt), encoding="utf-8")
+        result = {"status": "passed", "blocking_count": 0, "warning_count": 0, "issues": []}
+        summary = {}
+        with patch("project_management.quick_verify._run", return_value=result):
+            _delivery(self.draft, [], summary)
+            self.assertEqual(summary["delivery"]["fonts"], {"mode": "subset", "families": 2, "parts": 3, "kb": 336})
+            receipt["font_warnings"] = ["font_embedding=No verified font for noto-serif-sc"]
+            self.receipt.write_text(json.dumps(receipt), encoding="utf-8")
+            result.update(status="passed-with-advisories", warning_count=2, issues=[
+                {"code": "font_glyph_coverage", "family": "IBM Plex Mono", "slot": "bold",
+                 "count": 2, "sample": "⌊⌋", "pages": [10, 11]},
+                {"code": "font_glyph_coverage", "family": "Inter", "slot": "regular",
+                 "count": 1, "sample": "✕", "pages": [3]},
+            ])
+            _delivery(self.draft, [], summary)
+        fonts = summary["delivery"]["fonts"]
+        self.assertEqual((fonts["warnings"], fonts["missing_glyphs"]), (1, 3))
+        self.assertEqual(fonts["sample"], "p10,11 IBM Plex Mono (bold): ⌊⌋")
+        with patch("project_management.quick_verify._verify", return_value={"status": "passed", **summary}):
+            output = self._cli()
+        self.assertEqual(output.count("[FONTS]"), 1)
+        self.assertEqual(output.count("⌊⌋"), 1)
+        self.assertIn("missing_glyphs=3", output)
+
+    def test_offline_font_warning_without_embedded_parts_is_visible(self) -> None:
+        from project_management.quick_verify import _delivery
+
+        self.receipt.write_text('{"font_warnings":["font_embedding=No verified font for inter"]}', encoding="utf-8")
+        result = {"status": "passed", "blocking_count": 0, "warning_count": 0}
+        summary = {}
+        with patch("project_management.quick_verify._run", return_value=result):
+            _delivery(self.draft, [], summary)
+        fonts = summary["delivery"]["fonts"]
+        self.assertEqual((fonts["parts"], fonts["warnings"], fonts["sample"]), (0, 1, "No verified font for inter"))
+
+    def test_long_font_details_yield_to_counts_and_complete_publish_command(self) -> None:
+        from project_management.quick_verify import _json_receipt
+
+        command = "python3 export.py --publish-draft --font-embed full"
+        fonts = {"mode": "full", "families": 4, "parts": 7, "kb": 336, "warnings": 2, "missing_glyphs": 17}
+        for detail in ("", "長" * 1500):
+            summary = {
+                "status": "passed", "publish_command": command,
+                "delivery": {"blockers": 0, "fonts": {**fonts, "sample": "字\x01" * 500},
+                             "source_reconciliation": {"details": detail}},
+            }
+            output = _json_receipt(summary)
+            self.assertLess(len(output.encode("utf-8")) + 1, 2400)
+            result = json.loads(output)
+            self.assertTrue(result["truncated"])
+            self.assertEqual(result["publish_command"], command)
+            self.assertEqual(result["delivery"]["fonts"], fonts)
+
     def test_rendered_wraps_surface_with_pages_in_bounded_receipts(self) -> None:
         from project_management.quick_verify import _delivery, _json_receipt
 
@@ -818,7 +995,7 @@ class QuickVerifyTests(unittest.TestCase):
         )
         self.slide.write_text(svg, encoding="utf-8")
         with patch("text_measure._preview_face") as probe:
-            probe.side_effect = lambda target, *_: {
+            probe.side_effect = lambda target, weight, characters, *, env=None: {
                 "substituted": target == "Microsoft YaHei", "preview": "Local Substitute",
             }
             checker = self._json("--skip-preview", "--no-notes", "--no-animations")["checker"]
@@ -1236,9 +1413,14 @@ class QuickVerifyTests(unittest.TestCase):
             self.assertNotIn("ppt/notesSlides/notesSlide1.xml", archive.namelist())
 
     def test_native_objects_receipt_reconciles_declared_vs_exported_charts(self) -> None:
-        # Plain shape slide emits no native_objects section.
+        # Plain shape slide emits no native_objects section, while retaining
+        # key zero-count capability fields in checker.carriers for review.
         plain = self._json("--skip-preview", "--no-animations", "--no-notes")
         self.assertNotIn("native_objects", plain)
+        for key in ("icons", "preset_shapes", "chart", "table"):
+            self.assertEqual(plain["checker"]["carriers"][key], 0, key)
+        self.assertNotIn("filter_uses", plain["checker"]["carriers"])
+        self.assertNotIn("formula_block", plain["checker"]["carriers"])
 
         # Slide with a declared native chart stub expands and reconciles activation.
         chart_svg = (

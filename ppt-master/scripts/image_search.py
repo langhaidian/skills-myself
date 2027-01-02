@@ -436,12 +436,14 @@ def _try_provider(
 # ---------------------------------------------------------------------------
 
 _MIN_DOWNLOAD_PIXELS = 800 * 600  # absolute floor for automated originals
-_DEFAULT_MIN_WIDTH, _DEFAULT_MIN_HEIGHT = 1200, 800
+_DEFAULT_MINIMUM = (1200, 800)
+_ORIENTATION_MINIMUMS = {"portrait": (800, 1200), "square": (900, 900)}
 _ARCHIVAL_MIN_WIDTH, _ARCHIVAL_MIN_HEIGHT = 320, 240
 
 
 def _minimum_dimensions(
-    width: Optional[int], height: Optional[int], *, archival: bool, row: Optional[dict] = None,
+    width: Optional[int], height: Optional[int], *, archival: bool = False,
+    orientation: str = "", row: Optional[dict] = None,
 ) -> tuple[int, int]:
     """Honor both explicit minima per axis before filling in unspecified defaults."""
     if row:
@@ -449,10 +451,14 @@ def _minimum_dimensions(
             width = max(row["min_width"], width or 0)
         if "min_height" in row:
             height = max(row["min_height"], height or 0)
+    if archival:
+        default_width, default_height = _ARCHIVAL_MIN_WIDTH, _ARCHIVAL_MIN_HEIGHT
+    else:
+        default_width, default_height = _ORIENTATION_MINIMUMS.get(orientation, _DEFAULT_MINIMUM)
     if width is None:
-        width = _ARCHIVAL_MIN_WIDTH if archival else _DEFAULT_MIN_WIDTH
+        width = default_width
     if height is None:
-        height = _ARCHIVAL_MIN_HEIGHT if archival else _DEFAULT_MIN_HEIGHT
+        height = default_height
     return width, height
 
 
@@ -701,7 +707,7 @@ def _stage_validated_image(
     min_height: int,
     enforce_thumbnail_floor: bool = True,
     metadata_dimensions: Optional[tuple[int, int]] = None,
-    public_only: bool = False,
+    public_only: bool = True,
     referer: Optional[str] = None,
 ) -> tuple[Path, tuple[int, int]]:
     """Download and validate beside the target without changing the canonical."""
@@ -1213,15 +1219,17 @@ def search_and_download(
                         provider_ranked.append(
                             (score, provider_name, candidate)
                         )
-            if not provider_ranked:
-                reason = "query"
-                if request.required_terms:
-                    reason += f" / required_terms={list(request.required_terms)}"
-                print(
-                    f"    no candidate matched {reason}; trying next provider/stage",
-                    file=sys.stderr,
-                )
-                continue
+            else:
+                # Only clean exhaustion establishes a no-match. Keep candidates
+                # already found if the provider failed on a later variant.
+                if not provider_ranked:
+                    reason = "query"
+                    if request.required_terms:
+                        reason += f" / required_terms={list(request.required_terms)}"
+                    print(
+                        f"    no candidate matched {reason}; trying next provider/stage",
+                        file=sys.stderr,
+                    )
             ranked.extend(provider_ranked)
 
         sorted_ranked = _dedupe_ranked_candidates(ranked)
@@ -2012,7 +2020,10 @@ def fetch_url_replace(
         return 1
     row_terms = _parse_required_terms(row.get("required_terms"))
     final_required_terms = tuple(dict.fromkeys((*inherited_required_terms, *row_terms, *required_terms)))
-    min_width, min_height = _minimum_dimensions(min_width, min_height, archival=archival, row=row)
+    orientation = prior.get("orientation") or orientation or row.get("orientation", "")
+    min_width, min_height = _minimum_dimensions(
+        min_width, min_height, archival=archival, orientation=orientation, row=row,
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -2040,7 +2051,7 @@ def fetch_url_replace(
         slide=prior.get("slide") or slide or row.get("slide", ""),
         purpose=prior.get("purpose") or purpose or row.get("purpose", ""),
         query=prior.get("search_query") or search_query or row.get("query", ""),
-        orientation=prior.get("orientation") or orientation or row.get("orientation", ""),
+        orientation=orientation,
         required_terms=final_required_terms,
         query_variants=row.get("query_variants"),
     )
@@ -2063,7 +2074,7 @@ def fetch_url_replace(
         item["attribution_text"] = credit
     if archival:
         item["archival"] = True
-    if archival or (min_width, min_height) != (_DEFAULT_MIN_WIDTH, _DEFAULT_MIN_HEIGHT):
+    if archival or (min_width, min_height) != _DEFAULT_MINIMUM:
         item.update(min_width=min_width, min_height=min_height)
 
     try:
@@ -2112,7 +2123,7 @@ def load_search_manifest(path: str) -> dict:
 
     Schema (top level): ``{"items": [ ... ]}``. Each item requires
     ``filename``, ``query``, ``status``. Optional per-item overrides:
-    ``query_variants``, ``candidate_page``, ``slide``, ``purpose``,
+    ``required_terms``, ``query_variants``, ``candidate_page``, ``slide``, ``purpose``,
     ``orientation``, ``provider``, ``strict_no_attribution``, ``min_width``,
     ``min_height``, ``last_error``.
     """
@@ -2142,7 +2153,8 @@ def load_search_manifest(path: str) -> dict:
             raise ValueError(f"{prefix} must be an object")
         for field in SEARCH_REQUIRED_ITEM_FIELDS:
             if field not in item:
-                raise ValueError(f"{prefix} missing required field '{field}'")
+                hint = f'. Start new items with "status": "{SEARCH_STATUS_PENDING}".' if field == "status" else ""
+                raise ValueError(f"{prefix} missing required field '{field}'{hint}")
             if not isinstance(item[field], str) or not item[field].strip():
                 raise ValueError(
                     f"{prefix} field '{field}' must be a non-empty string"
@@ -2231,8 +2243,8 @@ def _search_one_item(
     default_candidate_page: int,
     default_provider: Optional[str],
     default_strict: bool,
-    default_min_width: int,
-    default_min_height: int,
+    default_min_width: Optional[int],
+    default_min_height: Optional[int],
 ) -> tuple[
     Optional[dict],
     Optional[str],
@@ -2258,14 +2270,18 @@ def _search_one_item(
             "candidate_page must be 1 when max_candidates is 0"
         )
     _warn_weak_required_terms(required_terms)
+    width, height = _minimum_dimensions(
+        item.get("min_width", default_min_width), item.get("min_height", default_min_height),
+        orientation=orientation,
+    )
     request = ImageSearchRequest(
         query=item["query"],
         purpose=item.get("purpose", ""),
         orientation="" if orientation == "any" else orientation,
         filename=filename,
         slide=item.get("slide", ""),
-        min_width=int(item.get("min_width", default_min_width)),
-        min_height=int(item.get("min_height", default_min_height)),
+        min_width=width,
+        min_height=height,
         required_terms=required_terms,
         query_variants=_parse_query_variants(item.get("query_variants")),
     )
@@ -2371,11 +2387,13 @@ def _search_one_item(
 
 
 def _validate_sourced_image(
-    path: Path, row: dict, source: dict, default_min_width: int, default_min_height: int,
+    path: Path, row: dict, source: dict,
+    default_min_width: Optional[int], default_min_height: Optional[int],
 ) -> bool:
     """Replay direct URL size contracts without exempting provider originals."""
     direct = source.get("provider") in ("direct-url", "manual")
     archival = source.get("archival") is True
+    orientation = row.get("orientation") or source.get("orientation", "")
     dimensions = ("min_width", "min_height")
     if direct and (archival or any(key in source or key in row for key in dimensions)):
         for key in dimensions:
@@ -2383,16 +2401,16 @@ def _validate_sourced_image(
             if value is not None and (type(value) is not int or value < 1):
                 raise RuntimeError(f"invalid {key} in image_sources.json for {path.name}")
         width, height = _minimum_dimensions(
-            source.get("min_width"), source.get("min_height"), archival=archival, row=row,
+            source.get("min_width"), source.get("min_height"), archival=archival, orientation=orientation, row=row,
         )
         return _validate_downloaded_quality(
             path, min_width=width, min_height=height, enforce_thumbnail_floor=False,
         )
-    return _validate_downloaded_quality(
-        path,
-        min_width=row.get("min_width", default_min_width),
-        min_height=row.get("min_height", default_min_height),
+    width, height = _minimum_dimensions(
+        row.get("min_width", default_min_width), row.get("min_height", default_min_height),
+        orientation=orientation,
     )
+    return _validate_downloaded_quality(path, min_width=width, min_height=height)
 
 
 def run_search_manifest(
@@ -2407,8 +2425,8 @@ def run_search_manifest(
     candidate_page: int,
     default_provider: Optional[str],
     default_strict: bool,
-    default_min_width: int,
-    default_min_height: int,
+    default_min_width: Optional[int],
+    default_min_height: Optional[int],
 ) -> tuple[int, int, int, int, int]:
     """Process all Pending/Failed rows concurrently with a bounded pool.
 
@@ -2669,6 +2687,39 @@ def run_search_manifest(
 
 
 class _ImageSearchParser(argparse.ArgumentParser):
+    def _validate_batch_options(self, args: argparse.Namespace) -> None:
+        """Reject unused overrides before filling defaults, even for explicit default values."""
+        promoting = args.promote is not None or args.promote_batch is not None
+        if promoting and args.from_url:
+            self.error("--from-url cannot be combined with --promote or --promote-batch")
+
+        # Direct URL ingestion merges terms and dimensions with the matching row.
+        # Promotion reads search settings from the saved candidate pool.
+        fields = {"query_variant": "query_variants"}
+        if not args.from_url:
+            fields.update(query="query", orientation="orientation", require_terms="required_terms")
+        if promoting:
+            fields.update(min_width="min_width", min_height="min_height")
+        if promoting or args.from_url:
+            fields.update(provider="provider", candidate_page="candidate_page")
+            if args.save_candidates or args.max_candidates is not None or args.concurrency is not None:
+                self.error(
+                    "--save-candidates, --max-candidates and --concurrency apply only to provider searches "
+                    "in --batch mode. Remove them when downloading a selected image."
+                )
+        else:
+            fields.update(filename="filename", purpose="purpose", slide="slide")
+        conflicts = []
+        for name, field in fields.items():
+            if getattr(args, name) is not None:
+                option = "positional query" if name == "query" else "--" + name.replace("_", "-")
+                conflicts.append(f"{option} -> '{field}'")
+        if conflicts:
+            self.error(
+                "Unused arguments in this --batch mode. Set the corresponding JSON fields on the "
+                f"relevant manifest rows before searching ({', '.join(conflicts)})."
+            )
+
     def parse_args(
         self,
         args: Optional[list[str]] = None,
@@ -2676,10 +2727,21 @@ class _ImageSearchParser(argparse.ArgumentParser):
     ) -> argparse.Namespace:
         """Keep numeric defaults for parser callers and honor either flag order."""
         parsed = super().parse_args(args, namespace)
+        if parsed.batch:
+            self._validate_batch_options(parsed)
+            if parsed.output == ".":
+                parsed.output = str(Path(parsed.batch).parent)
+        parsed.orientation = parsed.orientation or "any"
+        parsed.purpose = parsed.purpose or ""
+        parsed.slide = parsed.slide or ""
+        if parsed.max_candidates is None:
+            parsed.max_candidates = DEFAULT_CANDIDATE_PAGE_SIZE
+        if parsed.candidate_page is None:
+            parsed.candidate_page = 1
         parsed.explicit_min_width = parsed.min_width
         parsed.explicit_min_height = parsed.min_height
         parsed.min_width, parsed.min_height = _minimum_dimensions(
-            parsed.min_width, parsed.min_height, archival=parsed.archival,
+            parsed.min_width, parsed.min_height, archival=parsed.archival, orientation=parsed.orientation,
         )
         return parsed
 
@@ -2721,7 +2783,8 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         default=".",
-        help="Output directory. Manifest defaults to <output>/image_sources.json.",
+        help="Output directory (default: --batch manifest directory or current directory). "
+             "Provenance defaults to <output>/image_sources.json.",
     )
     parser.add_argument(
         "--provider",
@@ -2735,17 +2798,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--orientation",
         choices=ORIENTATION_CHOICES,
-        default="any",
-        help="Preferred orientation.",
+        help="Default minimums are 1200x800 for landscape/any, 800x1200 for portrait and 900x900 for square.",
     )
     parser.add_argument(
         "--purpose",
-        default="",
         help="Purpose tag stored in the manifest (e.g. background, hero, side).",
     )
     parser.add_argument(
         "--slide",
-        default="",
         help="Slide identifier the image belongs to (e.g. 01_cover).",
     )
     parser.add_argument(
@@ -2759,12 +2819,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-width",
         type=int,
-        help=f"Minimum acceptable image width in pixels (default: {_DEFAULT_MIN_WIDTH}).",
+        help="Override the minimum image width in pixels.",
     )
     parser.add_argument(
         "--min-height",
         type=int,
-        help=f"Minimum acceptable image height in pixels (default: {_DEFAULT_MIN_HEIGHT}).",
+        help="Override the minimum image height in pixels.",
     )
     parser.add_argument(
         "--require-terms",
@@ -2817,7 +2877,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-candidates",
         type=int,
-        default=DEFAULT_CANDIDATE_PAGE_SIZE,
         help=(
             "Thumbnail page size with --save-candidates (default: "
             f"{DEFAULT_CANDIDATE_PAGE_SIZE}); 0 explicitly keeps every "
@@ -2827,7 +2886,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--candidate-page",
         type=int,
-        default=1,
         help=(
             "Ranked thumbnail page to fetch with --save-candidates "
             "(default: 1). Batch items may override this with candidate_page."
@@ -2938,11 +2996,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--candidate-page must be a positive integer")
     if args.max_candidates == 0 and args.candidate_page != 1:
         parser.error("--candidate-page must be 1 when --max-candidates is 0")
-    if args.batch and args.query and not args.promote and not args.from_url:
-        parser.error(
-            "a positional query is not used in --batch mode; put the query in "
-            "the manifest row, or drop --batch for a single-query search"
-        )
 
     output_dir = Path(args.output)
 
@@ -2966,9 +3019,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             slide=args.slide,
             strict_no_attribution=args.strict_no_attribution,
         )
-
-    if args.batch and args.output == ".":
-        output_dir = Path(args.batch).parent
 
     # --- Direct URL ingestion ---
     if args.from_url:
@@ -3024,8 +3074,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 candidate_page=args.candidate_page,
                 default_provider=args.provider,
                 default_strict=args.strict_no_attribution,
-                default_min_width=args.min_width,
-                default_min_height=args.min_height,
+                default_min_width=args.explicit_min_width,
+                default_min_height=args.explicit_min_height,
             )
         except KeyboardInterrupt:
             print("\n\nInterrupted by user. Partial progress preserved in manifest.")
@@ -3078,6 +3128,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         saved_orientation = str(saved_request.get("orientation") or "any")
         if not orientation and saved_orientation != "any":
             orientation = saved_orientation
+            min_width, min_height = _minimum_dimensions(
+                args.explicit_min_width, args.explicit_min_height, orientation=orientation,
+            )
             inherited.append(f"orientation={orientation}")
         for field in ("min_width", "min_height"):
             saved_value = saved_request.get(field)
@@ -3085,8 +3138,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 isinstance(saved_value, int)
                 and not isinstance(saved_value, bool)
                 and saved_value > 0
-                and getattr(args, field) == parser.get_default(field)
-                and saved_value != getattr(args, field)
+                and getattr(args, f"explicit_{field}") is None
+                and saved_value != (min_width if field == "min_width" else min_height)
             ):
                 if field == "min_width":
                     min_width = saved_value
@@ -3158,12 +3211,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if result.candidate is None:
-        print(
-            f"{result.error or 'Image search failed'}. "
+        advice = (
             "Try a shorter query, use default attribution mode if strict mode "
-            "is enabled, or set an API key for a keyed provider.",
-            file=sys.stderr,
+            "is enabled, or set an API key for a keyed provider."
+            if result.failure_kind == SEARCH_FAILURE_NO_MATCH
+            else "Check the provider or download error before retrying."
         )
+        print(f"{result.error or 'Image search failed'}. {advice}", file=sys.stderr)
         return 1
 
     print(

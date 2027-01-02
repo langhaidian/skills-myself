@@ -8,11 +8,10 @@ import hashlib
 import io
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote_to_bytes
 from xml.etree import ElementTree as ET
 
 from pptx_shapes import (
@@ -44,6 +43,8 @@ from pptx_to_svg.preset_authoring import (
     connector_target,
 )
 from resource_paths import (
+    decode_data_uri_payload,
+    is_data_uri,
     resolve_external_image_reference,
     svg_image_payload_error,
 )
@@ -54,6 +55,8 @@ from .context import (
     TEXT_FLOW_REFLOW,
     TEXT_FLOW_SPLIT,
     ConvertContext,
+    RasterTarget,
+    RasterVariants,
     ShapeResult,
 )
 from .hyperlinks import (
@@ -112,6 +115,7 @@ from .styles import (
     get_element_opacity, get_fill_opacity, get_stroke_opacity,
 )
 from .paths import (
+    LineLengths,
     PathCommand,
     normalize_path_commands,
     parse_svg_path,
@@ -119,6 +123,7 @@ from .paths import (
     path_commands_to_drawingml,
     quantize_clip_commands,
     resolve_clip_contour,
+    straight_path_lengths,
     svg_path_to_absolute,
     transform_path_commands,
 )
@@ -329,7 +334,10 @@ def _valid_binary_image_payload(img_format: str, img_data: bytes) -> bool:
         with Image.open(io.BytesIO(img_data)) as image:
             actual = (image.format or '').upper()
             image.verify()
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        # verify() does not decode JPEG scan data and can consume the stream.
+        with Image.open(io.BytesIO(img_data)) as image:
+            image.load()
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return False
     if expected == 'JPEG' and actual == 'MPO':
         # A camera multi-picture JPEG is a JPEG stream followed by sibling
@@ -350,7 +358,7 @@ def _require_image_payload(img_format: str, img_data: bytes, error: str) -> None
 
 def _decode_data_image_uri(href: str) -> tuple[str, bytes] | None:
     """Decode one image data URI before validating its payload."""
-    if not href.startswith('data:') or ',' not in href:
+    if not is_data_uri(href) or ',' not in href:
         return None
 
     header, payload = href.split(',', 1)
@@ -366,15 +374,8 @@ def _decode_data_image_uri(href: str) -> tuple[str, bytes] | None:
     if img_format is None:
         return None
 
-    is_base64 = any(
-        part.strip().lower() == 'base64'
-        for part in header.split(';')[1:]
-    )
     try:
-        if is_base64:
-            img_data = base64.b64decode(payload, validate=True)
-        else:
-            img_data = unquote_to_bytes(payload)
+        img_data = decode_data_uri_payload(header, payload)
     except (ValueError, binascii.Error):
         return None
     return img_format, img_data
@@ -415,7 +416,7 @@ def load_project_image_source(
     if elem.tag != f'{{{SVG_NS}}}image':
         raise ValueError('expected an SVG-namespace <image> element')
     href = _project_image_href(elem)
-    if href.startswith('data:'):
+    if is_data_uri(href):
         decoded = _decode_data_image_uri(href)
         error = 'data URI must contain a supported, non-empty image with valid encoding and bytes'
         if decoded is None:
@@ -452,6 +453,7 @@ def project_image_errors(
     *,
     allow_template_placeholders: bool = False,
     resource_root: Path | None = None,
+    source_loader: Callable[..., ProjectImageSource] | None = None,
 ) -> list[str]:
     """Return source and frame errors for exact SVG image elements."""
     errors: list[str] = []
@@ -496,7 +498,7 @@ def project_image_errors(
         ):
             continue
         try:
-            load_project_image_source(elem, svg_dir, resource_root)
+            (source_loader or load_project_image_source)(elem, svg_dir, resource_root)
         except ValueError as exc:
             errors.append(f'{label} invalid image source: {exc}')
     return sorted(errors)
@@ -1351,11 +1353,15 @@ def _shape_paints(
     elem: ET.Element,
     ctx: ConvertContext,
     extent: tuple[int, int],
+    *,
+    line_lengths: LineLengths | None = None,
 ) -> tuple[str, str]:
     """Use the resolved native frame for both fill and outline gradients."""
     size = _gradient_size(elem, ctx, extent)
     fill = build_fill_xml(elem, ctx, get_fill_opacity(elem, ctx), gradient_size=size)
-    stroke = build_stroke_xml(elem, ctx, get_stroke_opacity(elem, ctx), gradient_size=size)
+    stroke = build_stroke_xml(
+        elem, ctx, get_stroke_opacity(elem, ctx), gradient_size=size, line_lengths=line_lengths,
+    )
     return fill, stroke
 
 
@@ -1685,6 +1691,16 @@ def convert_circle(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
 # line
 # ---------------------------------------------------------------------------
 
+def _needs_line_lengths(elem: ET.Element, ctx: ConvertContext) -> bool:
+    # Older imports carry the source shape ID but no size flag on the marker.
+    return (
+        elem.get('data-pptx-prst') in STRAIGHT_PRESETS
+        and elem.get('data-pptx-shape-id') is None
+        and elem.get('data-pptx-custgeom') is None
+        and any(_get_attr(elem, key, ctx) for key in ('marker-start', 'marker-end'))
+    )
+
+
 def convert_line(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
     """Convert SVG <line> to an editable native line or preserved connector."""
     preset_geom = _build_preset_geom_from_meta(elem, ctx)
@@ -1708,6 +1724,10 @@ def convert_line(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
 
     min_x = min(x1, x2)
     min_y = min(y1, y2)
+    lengths = None
+    if _needs_line_lengths(elem, ctx):
+        length = px_to_emu(math.hypot(x2 - x1, y2 - y1))
+        lengths = LineLengths(total=length, first=length, last=length)
 
     stroke_op = get_stroke_opacity(elem, ctx)
 
@@ -1742,7 +1762,7 @@ def convert_line(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
                 flip_attrs.append(' flipV="1"')
             xfrm_attr += ''.join(flip_attrs)
         size = _gradient_size(elem, ctx, (w_emu, h_emu))
-        stroke = build_stroke_xml(elem, ctx, stroke_op, gradient_size=size)
+        stroke = build_stroke_xml(elem, ctx, stroke_op, gradient_size=size, line_lengths=lengths)
         xml = _wrap_geometry_object(
             elem,
             ctx,
@@ -1763,16 +1783,17 @@ def convert_line(elem: ET.Element, ctx: ConvertContext) -> ShapeResult | None:
     # The line preset runs from (0, 0) to (w, h). Flips preserve the SVG
     # direction for dashes and arrowheads, even with reversed endpoints.
     width, height = abs(x2 - x1), abs(y2 - y1)
-    minimum = 0 if bound_line else 1
-    w_emu = max(minimum, px_to_emu(width))
-    h_emu = max(minimum, px_to_emu(height))
+    w_emu, h_emu = px_to_emu(width), px_to_emu(height)
+    if not w_emu and not h_emu:
+        if bound_line:
+            raise ValueError('Bound line endpoints must be distinct')
+        # The preset importer accepts one zero axis but cannot draw a zero-size frame.
+        w_emu = h_emu = 1
     flip_v = (y1 > y2) != (elem.get('data-pptx-prst') == 'lineInv')
     flip_attr = (' flipH="1"' if x1 > x2 else '') + (' flipV="1"' if flip_v else '')
-    stroke = build_stroke_xml(elem, ctx, stroke_op, gradient_size=(width, height))
+    stroke = build_stroke_xml(elem, ctx, stroke_op, gradient_size=(width, height), line_lengths=lengths)
     geom = preset_geom or '<a:prstGeom prst="line"><a:avLst/></a:prstGeom>'
     if bound_line:
-        if not w_emu and not h_emu:
-            raise ValueError('Bound line endpoints must be distinct')
         xml = _wrap_geometry_object(
             elem, ctx, shape_id, f'Connector {shape_id}',
             off_x, off_y, w_emu, h_emu, geom, '<a:noFill/>', stroke, xfrm_attr=flip_attr,
@@ -1871,7 +1892,12 @@ def _convert_freeform(
         w, h = px_to_emu(width), px_to_emu(height)
         xfrm = '', x, y, w, h, (x, y, x + w, y + h)
     xfrm_attr, off_x, off_y, w_emu, h_emu, bounds_emu = xfrm
-    fill, stroke = _shape_paints(elem, ctx, (w_emu, h_emu))
+    lengths = None
+    if _needs_line_lengths(elem, ctx):
+        # Gradient geometry stays local, but its arrow budget uses slide coordinates.
+        measured = transform_path_commands(commands, matrix) if local_paint else commands
+        lengths = straight_path_lengths(measured)
+    fill, stroke = _shape_paints(elem, ctx, (w_emu, h_emu), line_lengths=lengths)
 
     geom = native_geom
     if geom is None:
@@ -2146,6 +2172,7 @@ _MONOSPACE_ADVANCE_EM = {
     'fira code': 0.60,
     'fira mono': 0.60,
     'hack': 0.602,
+    'ibm plex mono': 0.60,
     'ibm plex mono': 0.60,
     'inconsolata': 0.50,
     'jetbrains mono': 0.60,
@@ -4191,7 +4218,7 @@ def _read_svg_image_size(data: bytes) -> tuple[float, float] | None:
     """Read an SVG image's viewport ratio from root dimensions or viewBox."""
     try:
         root = ET.fromstring(data)
-    except ET.ParseError:
+    except (ET.ParseError, LookupError, ValueError):
         return None
     if root.tag != f'{{{SVG_NS}}}svg':
         return None
@@ -4520,12 +4547,33 @@ def _optimize_image_for_pptx(
     display_h: float,
     *,
     visible_source_fraction: tuple[float, float] | None = None,
+    source_digest: bytes | None = None,
 ) -> tuple[bytes, str]:
-    """Optimize full raster image bytes for native PPTX embedding."""
-    if not ctx.image_optimize:
+    """Optimize a validated raster, keeping the original if re-encoding fails."""
+    if not ctx.image_optimize or img_format.lower() in {'svg', 'emf', 'wmf'}:
         return img_data, img_format
-    if img_format.lower() in {'svg', 'emf', 'wmf'}:
-        return img_data, img_format
+
+    def target_for(size: tuple[int, int]) -> RasterTarget:
+        # Different visible windows can resolve to the same full-source pixel size.
+        target = _fit_full_image_target(
+            *size, display_w, display_h,
+            sizing=ctx.image_sizing,
+            max_dimension=ctx.image_max_dimension,
+            scale=ctx.image_scale,
+            visible_source_fraction=visible_source_fraction,
+        )
+        return RasterTarget(
+            size=target, image_format=img_format, sizing=ctx.image_sizing,
+            max_dimension=ctx.image_max_dimension, scale=ctx.image_scale, quality=ctx.image_quality,
+        )
+
+    # The complete source digest includes mode, palette, alpha and EXIF orientation.
+    digest = source_digest or hashlib.sha256(img_data).digest()
+    variants = ctx.image_cache.get(digest)
+    if variants is not None:
+        key = target_for(variants.size)
+        if key in variants.media:
+            return variants.media[key] or (img_data, img_format)
 
     try:
         from PIL import Image, UnidentifiedImageError  # type: ignore
@@ -4535,8 +4583,8 @@ def _optimize_image_for_pptx(
     try:
         img = Image.open(io.BytesIO(img_data))
         img.load()
-    except (UnidentifiedImageError, OSError, ValueError):
-        return img_data, img_format
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise ValueError(f'Cannot decode {img_format} image pixels: {exc}') from exc
 
     # Multi-frame images (animated GIF / WebP / APNG): resize/re-encode
     # below keeps frame 0 only, flattening the animation in the exported
@@ -4548,25 +4596,22 @@ def _optimize_image_for_pptx(
 
     geometry_normalized = _has_exif_geometry_transform(img)
     img = _prepare_raster_for_geometry(img)
-    target_w, target_h = _fit_full_image_target(
-        img.size[0],
-        img.size[1],
-        display_w,
-        display_h,
-        sizing=ctx.image_sizing,
-        max_dimension=ctx.image_max_dimension,
-        scale=ctx.image_scale,
-        visible_source_fraction=visible_source_fraction,
-    )
+    if variants is None:
+        variants = RasterVariants(img.size)
+        ctx.image_cache[digest] = variants
+        key = target_for(variants.size)
 
-    original_size = img.size
-    img = _resize_for_target(img, target_w, target_h)
-    resized = img.size != original_size
+    try:
+        img = _resize_for_target(img, *key.size)
+    except (OSError, ValueError):
+        return img_data, img_format
+    resized = img.size != variants.size
     if (
         ctx.image_sizing == 'cap'
         and not geometry_normalized
         and not resized
     ):
+        variants.media[key] = None
         return img_data, img_format
     # Preserve source semantics: only an original JPEG stays lossy. PNG and
     # other static raster formats use lossless PNG after any resize.
@@ -4575,15 +4620,16 @@ def _optimize_image_for_pptx(
     if encoded is None:
         return img_data, img_format
 
-    optimized_data, optimized_format = encoded
     if (
         not geometry_normalized
         and not resized
-        and len(optimized_data) >= len(img_data)
+        and len(encoded[0]) >= len(img_data)
     ):
+        variants.media[key] = None
         return img_data, img_format
 
-    return optimized_data, optimized_format
+    variants.media[key] = encoded
+    return encoded
 
 
 def _compute_slice_src_rect(
@@ -4705,7 +4751,18 @@ def _resolve_image_meet_fit(
         return None
 
     img_w, img_h = _read_image_size(img_data)
-    if img_w is None or img_h is None or img_w <= 0 or img_h <= 0:
+    if img_w is None or img_h is None:
+        return None
+    return _compute_meet_fit(img_w, img_h, box_w, box_h, align)
+
+
+def _compute_meet_fit(
+    img_w: float, img_h: float,
+    box_w: float, box_h: float,
+    align: str,
+) -> tuple[float, float, float, float] | None:
+    """Fit an already measured image into the aligned SVG viewport."""
+    if img_w <= 0 or img_h <= 0:
         return None
     if box_w <= 0 or box_h <= 0:
         return None
@@ -4880,30 +4937,35 @@ def _convert_picture(
     """Emit ordinary and nested images from one local frame and one source window."""
     image = crop.image if crop else elem
     source = load_project_image_source(image, ctx.svg_dir, ctx.resource_root)
+    digest = hashlib.sha256(source.img_data).digest() if ctx.image_optimize and source.is_raster else None
     inner_clip = crop is not None and image.get('clip-path') is not None
     clip = _resolve_clip_geometry(
         image if inner_clip else elem, ctx, frame, inner_crop=crop if inner_clip else None,
     )
     meet = False
+    src_rect = None
     if crop:
         src_rect = (crop.src_l, crop.src_t, crop.src_r, crop.src_b)
     else:
         x, y, w, h = frame
         align, mode = parse_project_image_aspect_ratio(image.get('preserveAspectRatio'))
         meet = align != 'none' and mode == 'meet'
-        src_rect = _resolve_image_src_rect_values(image, source.img_data, w, h)
-        if meet and clip == _RECT_GEOMETRY:
-            fit = _resolve_image_meet_fit(image, source.img_data, w, h)
-            if fit is not None:
-                dx, dy, fit_w, fit_h = fit
-                frame = (x + dx, y + dy, fit_w, fit_h)
-        elif meet:
-            # The aspect guard concerns the original viewport, before clipping.
-            img_w, img_h = _read_image_size(source.img_data)
+        if align != 'none':
+            variants = ctx.image_cache.get(digest) if digest is not None else None
+            img_w, img_h = variants.size if variants is not None else _read_image_size(source.img_data)
             if img_w and img_h:
-                mismatch = clipped_meet_error(image, img_w, img_h, w, h)
-                if mismatch:
-                    raise ValueError(mismatch)
+                if mode == 'slice':
+                    src_rect = _compute_slice_src_rect(img_w, img_h, w, h, align)
+                elif clip == _RECT_GEOMETRY:
+                    fit = _compute_meet_fit(img_w, img_h, w, h, align)
+                    if fit is not None:
+                        dx, dy, fit_w, fit_h = fit
+                        frame = (x + dx, y + dy, fit_w, fit_h)
+                else:
+                    # The aspect guard concerns the original viewport, before clipping.
+                    mismatch = clipped_meet_error(image, img_w, img_h, w, h)
+                    if mismatch:
+                        raise ValueError(mismatch)
 
     if isinstance(clip, _ImageClip):
         frame, src_rect = _clip_picture_frame(frame, clip, src_rect)
@@ -4921,7 +4983,7 @@ def _convert_picture(
         visible_source_fraction = ((100000 - l - r) / 100000, (100000 - t - b) / 100000)
     img_data, img_format = _optimize_image_for_pptx(
         ctx, source.img_data, source.img_format, ext_cx / EMU_PER_PX, ext_cy / EMU_PER_PX,
-        visible_source_fraction=visible_source_fraction,
+        visible_source_fraction=visible_source_fraction, source_digest=digest,
     )
     svg_r_id: str | None = None
     if img_format == 'svg':

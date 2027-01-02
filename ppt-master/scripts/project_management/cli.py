@@ -5,7 +5,8 @@ Usage:
     python3 scripts/project_manager.py init <project_name> [--format <registered_format>]
         [--dir <path>] [--quick-generate]
     python3 scripts/project_manager.py import-sources <project_path> <source1> [<source2> ...] [--move | --copy]
-    python3 scripts/project_manager.py inspect-reference <project_path> <ref.pptx> [...] [--skip-preview] [--json]
+    python3 scripts/project_manager.py inspect-reference <project_path> <ref> [ref ...]
+        [--max-pages N | --pages LIST] [--skip-preview] [--json]
     python3 scripts/project_manager.py scaffold-spec <project_path>
     python3 scripts/project_manager.py scaffold-lock <project_path>
     python3 scripts/project_manager.py compile-lock <project_path> [--json]
@@ -47,12 +48,6 @@ from urllib.parse import urlparse
 
 from . import quick_verify
 from .commands import COMMAND_STAGES, next_commands, next_commands_hint
-from .page_context import (
-    build_page_context,
-    page_context_usage_report,
-    record_page_context_usage,
-    render_page_context,
-)
 from .paths import (
     PROJECTS_ROOT,
     REPO_ROOT,
@@ -70,6 +65,7 @@ from workflow_log import append_note  # noqa: E402
 try:
     from project_utils import (
         CANVAS_FORMATS,
+        DEFERRED_CANVAS_MESSAGE,
         get_project_info as get_project_info_common,
         normalize_canvas_format,
         validate_project_structure,
@@ -81,6 +77,7 @@ except ImportError:
         sys.path.insert(0, str(tools_dir))
     from project_utils import (  # type: ignore
         CANVAS_FORMATS,
+        DEFERRED_CANVAS_MESSAGE,
         get_project_info as get_project_info_common,
         normalize_canvas_format,
         validate_project_structure,
@@ -100,22 +97,16 @@ from _dispatcher import (  # noqa: E402
     PRESENTATION_SUFFIXES,
     build_conversion_command,
 )
+from _image_validation import (  # noqa: E402
+    BITMAP_IMAGE_SUFFIXES,
+    NATIVE_IMAGE_SUFFIXES as IMAGE_ASSET_SUFFIXES,
+)
 from _markdown_links import rewrite_local_asset_links  # noqa: E402
-from _text_encoding import decode_text_source  # noqa: E402
+from _text_encoding import decode_text_source, read_json_text  # noqa: E402
 
 SOURCE_DIRNAME = "sources"
 TEXT_SOURCE_SUFFIXES = {".md", ".markdown", ".txt"}
 TABLE_TEXT_SUFFIXES = {".csv", ".tsv"}
-BITMAP_IMAGE_SUFFIXES = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif",
-}
-IMAGE_ASSET_SUFFIXES = BITMAP_IMAGE_SUFFIXES | {
-    ".emf", ".wmf", ".svg",
-}
-DEFERRED_CANVAS_MESSAGE = (
-    "Canvas is determined during authoring and recorded in spec_lock.md "
-    "(Guided Mode) or the first SVG (Quick Mode)."
-)
 
 
 _IMPORT_LOCK_FILENAME = ".import-sources.lock"
@@ -208,44 +199,54 @@ def _is_project_tree(source_path: Path) -> bool:
     return False
 
 
+def _safe_image_name(filename: str, *, allow_relative: bool = False) -> bool:
+    """Accept POSIX subpaths only in source manifests, never in the runtime pool."""
+    return (
+        not any(char in filename for char in ("\\", ":", "\0"))
+        and (allow_relative or "/" not in filename)
+        and all(part.strip() and part not in {".", ".."} for part in filename.split("/"))
+    )
+
+
 def _validate_image_manifest(
     payload: object,
     path: Path,
+    *,
+    allow_relative: bool = False,
 ) -> list[dict]:
-    """Require a safe, case-insensitively unique image manifest payload."""
+    """Validate source paths exactly and runtime names case-insensitively."""
     if not isinstance(payload, list):
         raise RuntimeError(
             f"Image manifest must be a JSON array: {path}"
         )
 
     seen_filenames: dict[str, str] = {}
+    validated = []
     for index, item in enumerate(payload):
         if not isinstance(item, dict):
             raise RuntimeError(
                 f"Existing image manifest item {index} must be an object: {path}"
             )
         filename = item.get("filename")
-        if (
-            not isinstance(filename, str)
-            or not filename.strip()
-            or filename in {".", ".."}
-            or "/" in filename
-            or "\\" in filename
-            or ":" in filename
-            or Path(filename).is_absolute()
-            or Path(filename).name != filename
-        ):
+        if not isinstance(filename, str) or not _safe_image_name(filename, allow_relative=allow_relative):
+            if allow_relative:
+                print(f"[WARN] Skipping unsafe image path at item {index} in {path}", file=sys.stderr)
+                continue
             raise RuntimeError(
                 f"Image manifest item {index} has no safe bare filename: {path}"
             )
-        normalized_filename = filename.casefold()
+        normalized_filename = filename if allow_relative else filename.casefold()
         if normalized_filename in seen_filenames:
+            if allow_relative:
+                print(f"[WARN] Skipping duplicate image path {filename!r} in {path}", file=sys.stderr)
+                continue
             raise RuntimeError(
                 f"Image manifest filename {filename!r} conflicts with "
                 f"{seen_filenames[normalized_filename]!r} (case-insensitive): {path}"
             )
         seen_filenames[normalized_filename] = filename
-    return payload
+        validated.append(item)
+    return validated
 
 
 def _read_existing_image_manifest(path: Path) -> list[dict]:
@@ -255,8 +256,8 @@ def _read_existing_image_manifest(path: Path) -> list[dict]:
     if not path.is_file():
         raise RuntimeError(f"Existing image manifest is not a regular file: {path}")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = json.loads(read_json_text(path))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RuntimeError(
             f"Existing image manifest is unreadable: {path} ({exc}); "
             "repair or restore it before importing more assets"
@@ -327,11 +328,29 @@ def is_within_path(path: Path, parent: Path) -> bool:
         return False
 
 
+def _is_conversion_profile_sidecar(path_str: str) -> bool:
+    return path_str.lower().endswith(".conversion_profile.json")
+
+
 def _has_usable_import(summary: dict[str, list[str]]) -> bool:
     """Return whether import-sources produced at least one usable source artifact."""
-    return any(
-        summary.get(key)
-        for key in ("archived", "markdown", "assets", "images", "analysis")
+    failed_conversions = set(summary.get("conversion_failures") or ())
+    usable_archived = [
+        item for item in (summary.get("archived") or ())
+        if item not in failed_conversions and not _is_conversion_profile_sidecar(item)
+    ]
+    failed_analysis = set(summary.get("failed_analysis") or ())
+    usable_analysis = [
+        item for item in (summary.get("analysis") or ())
+        if item not in failed_analysis
+    ]
+    return bool(
+        usable_archived
+        or usable_analysis
+        or any(
+            summary.get(key)
+            for key in ("markdown", "assets", "images")
+        )
     )
 
 
@@ -420,6 +439,22 @@ class ProjectManager:
         if project_path.exists():
             raise FileExistsError(f"Project directory already exists: {project_path}")
 
+        from preflight import EnvironmentPreflightError, check_environment
+
+        env_report = check_environment(
+            profile="quick" if quick_generate else "guided",
+        )
+        if not env_report.ok:
+            raise EnvironmentPreflightError(env_report)
+        for warning in env_report.warnings:
+            print(f"[WARN] {warning}", file=sys.stderr)
+        for advisory in env_report.advisory:
+            detail = f" ({advisory.note})" if advisory.note else ""
+            print(
+                f"[WARN] Optional capability unavailable: {advisory.package}: {advisory.reason}{detail}",
+                file=sys.stderr,
+            )
+
         project_dirs = (
             ("svg_output",)
             if quick_generate
@@ -461,7 +496,8 @@ class ProjectManager:
                     "- `templates/`: project templates\n"
                     "- `live_preview/`: browser preview runtime files and history (lock.json, server.log, edits.jsonl, annotations.jsonl)\n"
                     "- `sources/`: source materials and normalized markdown\n"
-                    "- `analysis/`: machine-extracted intermediate analysis (PPTX intake, image_analysis.csv) — the pipeline's canonical must-read source/asset facts\n"
+                    "- `analysis/`: read PPTX intake and image_analysis.csv for source and asset facts. "
+                    "Keep `reference_decks/` isolated for visual guidance only.\n"
                     "- `validation/`: cold workflow audit log, SVG quality reports, and PPTX postflight audit reports\n"
                     "- `exports/`: final native DrawingML pptx deliverables only (timestamped); `_native_charts_tables.pptx` name with `--native-charts-and-tables`, `_narrated.pptx` name when narration audio is embedded\n"
                     "- `backup/<timestamp>/`: svg_output/ archive for exports to the default output path "
@@ -526,7 +562,8 @@ class ProjectManager:
         if move:
             shutil.move(str(source), str(destination))
         else:
-            shutil.copytree(source, destination)
+            # Do not dereference escaping links before the asset containment check.
+            shutil.copytree(source, destination, symlinks=True)
         return destination
 
     def _run_tool(self, args: list[str]) -> None:
@@ -552,6 +589,8 @@ class ProjectManager:
 
         if result.stdout.strip():
             print(result.stdout.strip())
+        if result.stderr.strip():
+            print(result.stderr.strip(), file=sys.stderr)
 
     def _import_pdf(self, pdf_path: Path, markdown_path: Path) -> None:
         route = build_conversion_command(
@@ -642,19 +681,33 @@ class ProjectManager:
         target.write_text(content, encoding="utf-8")
         return target
 
-    def _canonicalize_markdown_content(self, content: str) -> str:
+    def _canonicalize_markdown_content(self, content: str, asset_dir: Path | None = None) -> str | None:
         canonical = content.replace("\r\n", "\n")
-        canonical = re.sub(r"(?m)^(\s*Crawled:\s+).*$", r"\1__IGNORED__", canonical)
-        canonical = re.sub(r"(?m)^(\s*Imported:\s+).*$", r"\1__IGNORED__", canonical)
-        canonical = re.sub(r"([^\s\]()/]+_files)/", "__ASSET_DIR__/", canonical)
+        canonical = re.sub(
+            r"(?m)^([ \t]*(?:Crawled|Imported):[ \t]+).*$", r"\1__IGNORED__", canonical,
+        )
+        if asset_dir is not None:
+            marker = "__ASSET_DIR__"
+            if marker in canonical:
+                return None  # A literal path must not match a normalized companion link.
+            canonical = rewrite_local_asset_links(canonical, asset_dir.name, marker)
         return canonical.strip()
 
     def _find_equivalent_markdown(self, source_path: Path, sources_dir: Path) -> Path | None:
-        source_content = source_path.read_text(encoding="utf-8", errors="replace")
-        canonical_source = self._canonicalize_markdown_content(source_content)
+        def canonical(path: Path) -> str | None:
+            try:
+                content, _ = decode_text_source(path.read_bytes(), path)
+            except ValueError:
+                # A match can remove the incoming file. Never compare lossy text.
+                return None
+            return self._canonicalize_markdown_content(content, self._companion_asset_dir(path))
+
+        canonical_source = canonical(source_path)
+        if canonical_source is None:
+            return None
 
         for existing in sorted(sources_dir.iterdir()):
-            if existing.suffix.lower() not in {".md", ".markdown"}:
+            if existing.suffix.lower() not in {".md", ".markdown"} or not existing.is_file():
                 continue
             try:
                 if existing.resolve() == source_path.resolve():
@@ -662,9 +715,8 @@ class ProjectManager:
             except FileNotFoundError:
                 pass
 
-            existing_content = existing.read_text(encoding="utf-8", errors="replace")
             if (
-                self._canonicalize_markdown_content(existing_content) == canonical_source
+                canonical(existing) == canonical_source
                 and self._companion_assets_match(source_path, existing)
             ):
                 return existing
@@ -677,14 +729,17 @@ class ProjectManager:
         Canonical text ignores the asset folder name, so two exports with
         different charts behind the same references used to collapse into one.
         """
-        def snapshot(markdown: Path) -> dict[str, bytes] | None:
+        def snapshot(markdown: Path) -> dict[str, bytes | Path] | None:
             assets = self._companion_asset_dir(markdown)
             if assets is None:
                 return None
+            # Compare links by target without reading files outside the bundle.
             return {
-                path.relative_to(assets).as_posix(): path.read_bytes()
+                path.relative_to(assets).as_posix(): (
+                    path.resolve() if path.is_symlink() else path.read_bytes()
+                )
                 for path in assets.rglob("*")
-                if path.is_file()
+                if path.is_symlink() or path.is_file()
             }
 
         return snapshot(first) == snapshot(second)
@@ -700,14 +755,19 @@ class ProjectManager:
         markdown_path: Path,
         original_asset_dirname: str,
         imported_asset_dirname: str,
-    ) -> None:
+        *,
+        content: str | None = None,
+    ) -> bool:
         if original_asset_dirname == imported_asset_dirname:
-            return
+            return False
 
-        content = markdown_path.read_text(encoding="utf-8", errors="replace")
+        if content is None:
+            content, _ = decode_text_source(markdown_path.read_bytes(), markdown_path)
         updated = rewrite_local_asset_links(content, original_asset_dirname, imported_asset_dirname)
-        if updated != content:
-            markdown_path.write_text(updated, encoding="utf-8")
+        if updated == content:
+            return False
+        markdown_path.write_text(updated, encoding="utf-8", newline="")
+        return True
 
     def _merge_image_manifest(self, source_items: list[dict], destination_manifest: Path) -> None:
         """Merge per-source manifest items into the project-level manifest, keyed by filename."""
@@ -765,6 +825,8 @@ class ProjectManager:
         """Allocate a case-insensitive key, reusing an identical converter asset."""
         if not occupied_names:
             occupied_names.update(path.name.casefold() for path in images_dir.iterdir())
+            if existing_manifest:
+                occupied_names.update(name.casefold() for name in existing_manifest)
         candidate = images_dir / source_file.name
         counter = 2
         while candidate.name.casefold() in occupied_names:
@@ -794,18 +856,18 @@ class ProjectManager:
         receive a compact numeric suffix. Return source names mapped to runtime names.
         """
         manifest_path = asset_dir / "image_manifest.json"
-        if not manifest_path.is_file():
+        if not manifest_path.is_file() or not is_within_path(manifest_path, asset_dir):
             return {}
 
         try:
-            source_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"[WARN] Cannot read image manifest {manifest_path}: {exc}")
+            source_payload = json.loads(read_json_text(manifest_path))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(f"[WARN] Cannot read image manifest {manifest_path}: {exc}", file=sys.stderr)
             return {}
         try:
-            source_data = _validate_image_manifest(source_payload, manifest_path)
+            source_data = _validate_image_manifest(source_payload, manifest_path, allow_relative=True)
         except RuntimeError as exc:
-            print(f"[WARN] {exc}")
+            print(f"[WARN] {exc}", file=sys.stderr)
             return {}
 
         namespace = self._namespace_from_asset_dir(asset_dir)
@@ -821,10 +883,15 @@ class ProjectManager:
         }
         rename_map: dict[str, str] = {}
 
-        for source_file in sorted(asset_dir.iterdir()):
-            if not source_file.is_file():
+        # Keep top-level names first. Only descend for paths the converter recorded.
+        names = sorted(path.name for path in asset_dir.iterdir() if _safe_image_name(path.name))
+        names.extend(sorted(item["filename"] for item in source_data if "/" in item["filename"]))
+        for relative in names:
+            source_file = asset_dir / relative
+            if source_file.suffix.lower() not in IMAGE_ASSET_SUFFIXES or not source_file.is_file():
                 continue
-            if source_file.suffix.lower() not in IMAGE_ASSET_SUFFIXES:
+            if not is_within_path(source_file, asset_dir):
+                print(f"[WARN] Skipping image outside {asset_dir}: {relative}", file=sys.stderr)
                 continue
             new_name = self._image_destination_name(
                 images_dir,
@@ -836,21 +903,23 @@ class ProjectManager:
             destination = images_dir / new_name
             if source_file.resolve() != destination.resolve():
                 shutil.copy2(source_file, destination)
-            rename_map[source_file.name] = new_name
+            # Even byte-identical files with the same basename need distinct entries.
+            existing_manifest.pop(new_name, None)
+            rename_map[relative] = new_name
 
         rebased_items: list[dict] = []
         for item in source_data:
-            if not isinstance(item, dict):
-                continue
-            original = item.get("filename")
-            if not isinstance(original, str):
+            original = item["filename"]
+            if original not in rename_map:
                 continue
             new_item = dict(item)
-            new_item["filename"] = rename_map.get(original, original)
+            new_item["filename"] = rename_map[original]
+            if "/" in original:
+                new_item.setdefault("source_filename", original)
             new_item["source_namespace"] = namespace
             rebased_items.append(new_item)
 
-        self._merge_image_manifest(rebased_items, images_dir / "image_manifest.json")
+        self._merge_image_manifest(rebased_items, destination_manifest)
         print(
             f"Propagated {len(rename_map)} image asset(s) + manifest "
             f"from {asset_dir} → images/ (source_namespace {namespace!r} recorded in image_manifest.json)"
@@ -903,6 +972,8 @@ class ProjectManager:
         sources_dir: Path,
         move: bool,
     ) -> tuple[Path, Path | None, str | None]:
+        # Validate before moving any member of the bundle, including the profile.
+        content, _ = decode_text_source(source_path.read_bytes(), source_path)
         archived_markdown = self._copy_or_move_file(
             source_path,
             sources_dir / source_path.name,
@@ -926,18 +997,19 @@ class ProjectManager:
             sources_dir / f"{archived_markdown.stem}_files",
             move=move,
         )
-        self._rewrite_markdown_asset_refs(
+        rewritten = self._rewrite_markdown_asset_refs(
             archived_markdown,
             original_asset_dirname=asset_dir.name,
             imported_asset_dirname=imported_asset_dir.name,
+            content=content,
         )
 
-        note = None
+        changes = []
         if archived_markdown.stem != source_path.stem:
-            note = (
-                f"{source_path}: renamed imported markdown to {archived_markdown.name} "
-                f"and rewrote asset references to {imported_asset_dir.name}/"
-            )
+            changes.append(f"renamed imported markdown to {archived_markdown.name}")
+        if rewritten:
+            changes.append(f"rewrote asset references to {imported_asset_dir.name}/")
+        note = f"{source_path}: {' and '.join(changes)}" if changes else None
         return archived_markdown, imported_asset_dir, note
 
     def import_sources(
@@ -985,6 +1057,8 @@ class ProjectManager:
             "analysis": [],
             "notes": [],
             "skipped": [],
+            "conversion_failures": [],
+            "failed_analysis": [],
         }
         moved_web_sources: dict[Path, Path] = {}
 
@@ -1056,6 +1130,7 @@ class ProjectManager:
                 except Exception as exc:  # pragma: no cover - summary path
                     archived = self._archive_url_record(sources_dir, item)
                     summary["url_records"].append(str(archived))
+                    summary["conversion_failures"].append(item)
                     summary["skipped"].append(f"{item}: {exc}")
                     continue
 
@@ -1063,6 +1138,7 @@ class ProjectManager:
                     markdown_path.unlink(missing_ok=True)
                     archived = self._archive_url_record(sources_dir, item)
                     summary["url_records"].append(str(archived))
+                    summary["conversion_failures"].append(item)
                     summary["skipped"].append(f"{item}: URL conversion produced no usable Markdown")
                     continue
 
@@ -1276,8 +1352,10 @@ class ProjectManager:
                     summary["markdown"].append(str(markdown_path))
                     record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
+                    summary["conversion_failures"].append(str(archived_path))
                     summary["skipped"].append(f"{item}: PDF conversion failed ({exc})")
             elif suffix in PRESENTATION_SUFFIXES:
+                intake_str: str | None = None
                 try:
                     intake_dir = self._import_pptx_intake(archived_path, project_dir)
                     intake_str = str(intake_dir)
@@ -1302,7 +1380,12 @@ class ProjectManager:
                     self._import_presentation(archived_path, markdown_path)
                     summary["markdown"].append(str(markdown_path))
                     record_companion(markdown_path)
+                    if intake_str and intake_str in summary["failed_analysis"]:
+                        summary["failed_analysis"].remove(intake_str)
                 except Exception as exc:  # pragma: no cover - summary path
+                    summary["conversion_failures"].append(str(archived_path))
+                    if intake_str and intake_str not in summary["failed_analysis"]:
+                        summary["failed_analysis"].append(intake_str)
                     summary["skipped"].append(f"{item}: presentation conversion failed ({exc})")
             elif suffix in EXCEL_SUFFIXES:
                 if has_explicit_markdown:
@@ -1323,6 +1406,7 @@ class ProjectManager:
                     summary["markdown"].append(str(markdown_path))
                     record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
+                    summary["conversion_failures"].append(str(archived_path))
                     summary["skipped"].append(f"{item}: Excel conversion failed ({exc})")
             elif suffix in LEGACY_EXCEL_SUFFIXES:
                 summary["notes"].append(
@@ -1352,6 +1436,7 @@ class ProjectManager:
                     summary["markdown"].append(str(markdown_path))
                     record_companion(markdown_path)
                 except Exception as exc:  # pragma: no cover - summary path
+                    summary["conversion_failures"].append(str(archived_path))
                     summary["skipped"].append(f"{item}: document conversion failed ({exc})")
             elif suffix == ".txt":
                 markdown_path = self._normalize_text_source(archived_path, sources_dir)
@@ -1390,16 +1475,14 @@ class ProjectManager:
         )
 
         if project_path_obj.exists() and project_path_obj.is_dir():
-            project_info = get_project_info_common(str(project_path_obj))
+            info = get_project_info_common(str(project_path_obj))
             artifact_errors, artifact_warnings = validate_project_artifacts(
                 project_path_obj,
-                project_info,
+                info,
             )
             errors.extend(artifact_errors)
             warnings.extend(artifact_warnings)
 
-        if project_path_obj.exists() and project_path_obj.is_dir():
-            info = get_project_info_common(str(project_path_obj))
             if info.get("svg_files"):
                 svg_files = [project_path_obj / "svg_output" / name for name in info["svg_files"]]
                 expected_format = info.get("format")
@@ -1438,7 +1521,8 @@ def build_parser() -> argparse.ArgumentParser:
   python3 scripts/project_manager.py init demo
   python3 scripts/project_manager.py init widescreen --format ppt169
   python3 scripts/project_manager.py import-sources projects/demo file.md
-  python3 scripts/project_manager.py inspect-reference projects/demo report.pptx --json
+  python3 scripts/project_manager.py inspect-reference projects/demo brand.pptx report.pdf cover.png --json
+  python3 scripts/project_manager.py inspect-reference projects/demo report.pdf --pages 1,3-5
   python3 scripts/project_manager.py quick-verify projects/demo --json
   python3 scripts/project_manager.py compile-lock projects/demo
   python3 scripts/project_manager.py validate projects/demo
@@ -1494,8 +1578,16 @@ def build_parser() -> argparse.ArgumentParser:
         "inspect-reference", help="Inspect one-off visual references without importing content sources",
     )
     inspect.add_argument("project_path", type=Path, help="Existing project directory")
-    inspect.add_argument("references", type=Path, nargs="+", metavar="ref.pptx", help="Reference decks")
-    inspect.add_argument("--skip-preview", action="store_true", help="Skip LibreOffice rendering")
+    inspect.add_argument(
+        "references", type=Path, nargs="+", metavar="ref", help="Local PPTX, PDF or static PNG/JPEG/WebP",
+    )
+    inspect.add_argument(
+        "--max-pages", metavar="N", help="Sample uniformly only when a PDF exceeds N pages (default 100)",
+    )
+    inspect.add_argument(
+        "--pages", metavar="LIST", help="Full previews for selected pages of one PDF, e.g. 1,3-5. Excludes --max-pages",
+    )
+    inspect.add_argument("--skip-preview", action="store_true", help="Skip page PNGs and preview sheets")
     inspect.add_argument("--json", action="store_true", help="Print one compact JSON receipt")
 
     scaffold_spec = subparsers.add_parser(
@@ -1532,7 +1624,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="List command forms only. Follow the selected route's gates before running any tool.",
     )
     commands.add_argument("project_path", type=Path, help="Project directory")
-    commands.add_argument("--stage", choices=COMMAND_STAGES, default="all")
+    commands.add_argument("--stage", choices=COMMAND_STAGES, default="all", help="verify is an alias for finalize")
 
     quick_verify.add_arguments(subparsers.add_parser(
         "quick-verify", help="Check and stage a verified Quick or Guided Mode draft without publishing",
@@ -1580,12 +1672,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "init":
-            project_path = manager.init_project(
-                args.project_name,
-                args.format,
-                base_dir=args.dir,
-                quick_generate=args.quick_generate,
-            )
+            from preflight import EnvironmentPreflightError
+
+            try:
+                project_path = manager.init_project(
+                    args.project_name,
+                    args.format,
+                    base_dir=args.dir,
+                    quick_generate=args.quick_generate,
+                )
+            except EnvironmentPreflightError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
             print(f"[OK] Project initialized: {project_path}")
             print("Next:")
             if args.quick_generate:
@@ -1637,6 +1735,12 @@ def main(argv: list[str] | None = None) -> int:
             import_complete = _has_usable_import(summary)
             if import_complete:
                 print(f"[OK] Imported sources into: {args.project_path}")
+                if summary.get("conversion_failures"):
+                    print(
+                        f"[WARN] {len(summary['conversion_failures'])} source conversion(s) failed; "
+                        "check Skipped below before continuing.",
+                        file=sys.stderr,
+                    )
             else:
                 print(
                     f"[ERROR] No usable sources imported into: {args.project_path}",
@@ -1691,7 +1795,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.command == "inspect-reference":
                     from .reference_decks import format_inspection, inspect_references
 
-                    receipt = inspect_references(args.project_path, args.references, skip_preview=args.skip_preview)
+                    receipt = inspect_references(
+                        args.project_path, args.references, skip_preview=args.skip_preview,
+                        max_pages=args.max_pages, pages=args.pages,
+                    )
                 elif args.command == "reconstruct-spec":
                     from .reconstruct_spec import reconstruct_spec
 
@@ -1761,6 +1868,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "page-context":
+            from .page_context import build_page_context, record_page_context_usage, render_page_context
+
             result = build_page_context(args.project_path, args.page)
             output, measured_reads = render_page_context(
                 result,
@@ -1783,6 +1892,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "page-context-report":
+            from .page_context import page_context_usage_report
+
             report = page_context_usage_report(args.project_path)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0

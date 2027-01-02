@@ -43,7 +43,12 @@ from _conversion_profile import (  # noqa: E402
     profile_path_for,
     write_conversion_profile,
 )
-from _batch import expand_directory_inputs, reject_source_overwrite, unique_output_path  # noqa: E402
+from _batch import (  # noqa: E402
+    checked_asset_dir,
+    expand_directory_inputs,
+    reject_source_overwrite,
+    unique_output_path,
+)
 from _text_encoding import decode_text_source  # noqa: E402
 from _dispatcher import (  # noqa: E402
     build_conversion_command,
@@ -118,8 +123,14 @@ def _dispatch_output_arg(
     return None
 
 
-def run_backend(command: list[str], script_name: str) -> int:
-    _print_status(f"[>>] {script_name} {' '.join(command[2:])}")
+def run_backend(
+    command: list[str],
+    script_name: str,
+    *,
+    passthrough_stdout: bool = False,
+) -> int:
+    if not passthrough_stdout:
+        _print_status(f"[>>] {script_name} {' '.join(command[2:])}")
     try:
         result = subprocess.run(
             command,
@@ -132,7 +143,7 @@ def run_backend(command: list[str], script_name: str) -> int:
     except KeyboardInterrupt:
         return 130
     if result.stdout.strip():
-        print(result.stdout.strip(), file=sys.stderr)
+        print(result.stdout.strip(), file=sys.stdout if passthrough_stdout else sys.stderr)
     if result.stderr.strip():
         print(result.stderr.strip(), file=sys.stderr)
     return result.returncode
@@ -496,7 +507,8 @@ def dispatch_many(
             print(f"[ERROR] Batch output path is not a directory: {args.output}", file=sys.stderr)
             return 1
 
-    input_paths = {Path(item).resolve() for item in inputs if not is_url(item)}
+    sources = [Path(item) for item in inputs if not is_url(item)]
+    input_paths = {source.resolve() for source in sources}
     used_outputs = set(input_paths)
     try:
         output_args = [
@@ -532,7 +544,9 @@ def dispatch_many(
             if conversion_type in {"markdown", "text"} and output.resolve() == Path(input_arg).resolve():
                 # In-place passthrough does not write; its encoding guard remains authoritative.
                 continue
-            reject_source_overwrite(output, list(input_paths))
+            reject_source_overwrite(output, sources)
+            if conversion_type == "pptx":
+                checked_asset_dir(output, sources)
     except (OSError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
@@ -604,6 +618,21 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if "--inspect-images" in unknown_args:
+        if saw_directory or len(inputs) != 1 or conversion_types != ["web"]:
+            print(
+                "[ERROR] --inspect-images requires a single web URL input",
+                file=sys.stderr,
+            )
+            return 2
+        route = build_conversion_command(
+            inputs[0],
+            None,
+            forced_type="web",
+            extra_args=list(unknown_args),
+        )
+        return run_backend(route.command, route.script_name, passthrough_stdout=True)
 
     return dispatch_many(
         inputs,

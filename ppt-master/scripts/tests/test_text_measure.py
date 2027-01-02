@@ -106,11 +106,38 @@ class CalibrateRoleWeightTests(unittest.TestCase):
             info, = json.loads(path.read_text(encoding='utf-8'))['font_diagnostics']
             self.assertEqual(info['target'], 'Georgia')
 
-    def test_role_argument_accepts_a_bold_suffix(self) -> None:
+    def test_role_argument_distinguishes_size_from_optional_weight(self) -> None:
         from text_measure import _role_argument
 
         self.assertEqual(_role_argument('title:Arial:36'), ('title', 'Arial', 36.0, 'normal'))
-        self.assertEqual(_role_argument('title:Arial:36:bold'), ('title', 'Arial', 36.0, 'bold'))
+        self.assertEqual(_role_argument('title:Arial:100'), ('title', 'Arial', 100.0, 'normal'))
+        for weight in ('normal', 'bold', *(str(n) for n in range(100, 1000, 100))):
+            with self.subTest(weight=weight):
+                self.assertEqual(
+                    _role_argument(f'title:Arial:36:{weight}'), ('title', 'Arial', 36.0, weight),
+                )
+
+    def test_numeric_weight_calibrates_the_requested_face_and_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run_cli(
+                'calibrate', tmp, '--role', 'body:Calibri:24:700', '--role', 'title:Calibri:24:bold', '--json',
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        body = payload['roles']['body']
+        self.assertEqual((body['family'], body['size'], body['weight']), ('Calibri', 24, '700'))
+        self.assertEqual(body['latin_chars_per_100px'], payload['roles']['title']['latin_chars_per_100px'])
+        self.assertTrue(any('body' in note and 'bold' in note for note in payload['notes']))
+
+    def test_role_rejects_invalid_weight_before_writing_calibration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for weight in ('750', 'heavy', ''):
+                with self.subTest(weight=weight):
+                    result = _run_cli('calibrate', tmp, '--role', f'body:Calibri:24:{weight}')
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn('invalid WEIGHT', result.stderr)
+                    self.assertIn('700', result.stderr)
+            self.assertFalse((Path(tmp) / 'validation').exists())
 
     def test_bold_role_calibrates_wider(self) -> None:
         from text_measure import _calibration_payload
@@ -403,6 +430,34 @@ class WrapUnitTests(unittest.TestCase):
 
 
 class TextMeasureTests(unittest.TestCase):
+    def test_font_aliases_preserve_literal_dash_and_json_shapes(self) -> None:
+        width = measure_text('-', family='Arial', size=24, weight='700')
+        for command, options, expected in (
+            ('measure', (), [{'text': '-', 'width': width}]),
+            ('wrap', ('--max-width', '200', '--x', '0', '--dy', '28'),
+             {'lines': ['-'], 'widths': [width], 'max_width': 200, 'height': 1.2 * 24}),
+            ('box', ('--x', '0', '--y', '24', '--lines', '1'),
+             {'x': 0, 'y': 3.6, 'top': 3.6, 'width': round(width, 2), 'height': 28.8, 'bottom': 32.4}),
+        ):
+            with self.subTest(command=command):
+                result = _run_cli(
+                    command, '-', *options, '--font-family', 'Arial', '--font-size', '24',
+                    '--font-weight', '700', '--json',
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_help_explains_stdin_and_measure_json_array(self) -> None:
+        for command in ('measure', 'wrap', 'box'):
+            with self.subTest(command=command):
+                result = _run_cli(command, '--help')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                help_text = ' '.join(result.stdout.split())
+                self.assertIn('--stdin', help_text)
+                self.assertIn('"-" is literal', help_text)
+                self.assertIn('measure --json', help_text)
+                self.assertIn('JSON array [{"text": ..., "width": ...}]', help_text)
+
     def test_measure_matches_checker_estimator(self) -> None:
         run = {
             'text': SAMPLE,
@@ -1187,6 +1242,72 @@ class CjkMixedWrapRegressionTests(unittest.TestCase):
         # ℱ (U+2131) and ℝ (U+211D) render up to 1.0em in sans/CJK fallback fonts.
         self.assertGreaterEqual(estimate_text_width('ℱ', 24.0), 23.5)
         self.assertGreaterEqual(estimate_text_width('ℝ', 24.0), 23.5)
+
+    def test_curated_ofl_advances_cover_wide_digits_and_synthesized_italic(self):
+        from svg_to_pptx.drawingml.utils import get_font_advances
+
+        # Wide Space Grotesk bold digits ('0'=0.648em, '3'=0.606em -> 1.254em at 168px = 210.7px).
+        sg_bold = get_font_advances('Space Grotesk', 'bold')
+        self.assertIsNotNone(sg_bold)
+        self.assertGreater(sg_bold['0'], 0.63)
+        self.assertEqual(get_font_advances('Space Grotesk', 'bold', 'italic'), sg_bold)
+        self.assertAlmostEqual(
+            measure_text('03', size=168, family='Space Grotesk', weight='bold', include_headroom=False),
+            (sg_bold['0'] + sg_bold['3']) * 168,
+            places=2,
+        )
+        # Source Serif 4 has tabular digits (0.500em regular, 0.542em bold).
+        self.assertEqual(
+            sorted({get_font_advances('Source Serif 4', '400')[d] for d in '0123456789'}),
+            [0.5],
+        )
+        self.assertEqual(
+            sorted({get_font_advances('Source Serif 4', 'bold')[d] for d in '0123456789'}),
+            [0.542],
+        )
+        # Named standalone Medium and static CJK OFL faces expose bundled advances.
+        for family in (
+            'Inter', 'Playfair Display', 'IBM Plex Mono', 'Noto Serif SC',
+            'Noto Serif SC Medium', 'Noto Sans SC', 'Noto Sans SC Medium', 'LXGW WenKai',
+        ):
+            with self.subTest(family=family):
+                self.assertIsNotNone(get_font_advances(family, 'normal'))
+
+    def test_font_diagnostics_mounts_fontconfig_overlay_and_matches_medium_variant(self):
+        from text_measure import _font_diagnostics, _format_font_diagnostic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'fonts'
+            cache.mkdir()
+            (cache / 'SpaceGrotesk[wght].ttf').write_bytes(b'stub')
+            roles = {
+                'display': {'family': 'Space Grotesk, Noto Serif SC Medium', 'weight': 'normal'},
+                'missing': {'family': 'Missing Family', 'weight': 'normal'},
+            }
+            captured_envs = []
+
+            def fake_run(cmd, **kwargs):
+                captured_envs.append(kwargs.get('env'))
+                pattern = cmd[-1]
+                if pattern.startswith('Space Grotesk'):
+                    return subprocess.CompletedProcess(cmd, 0, 'Space Grotesk\n20-7e')
+                if pattern.startswith('Noto Serif SC Medium'):
+                    return subprocess.CompletedProcess(cmd, 0, 'Noto Serif SC\n4e00-9fff')
+                return subprocess.CompletedProcess(cmd, 0, 'Verdana\n20-7e')
+
+            with (
+                patch.dict(os.environ, {'PPT_MASTER_FONT_CACHE_DIR': str(cache)}),
+                patch('text_measure.subprocess.run', side_effect=fake_run),
+            ):
+                latin, ea, missing_lat, _ = _font_diagnostics(roles, ['03中'])
+            self.assertTrue(all(env and 'FONTCONFIG_FILE' in env for env in captured_envs))
+            self.assertEqual(latin['preview'], 'Space Grotesk')
+            self.assertFalse(latin['substituted'])
+            self.assertEqual(latin['advance_source'], 'bundled')
+            self.assertEqual(ea['preview'], 'Noto Serif SC')
+            self.assertFalse(ea['substituted'])
+            self.assertNotIn('local font substitution', _format_font_diagnostic(ea))
+            self.assertTrue(missing_lat['substituted'])
 
 
 if __name__ == '__main__':
